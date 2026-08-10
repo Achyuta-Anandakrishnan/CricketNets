@@ -64,19 +64,74 @@ struct BallProfile: Equatable, Codable {
     ///
     /// Takes RGB rather than HSV because chroma matching doesn't need the HSV conversion at all —
     /// on a frame with tens of thousands of samples, skipping it is worth having.
+    ///
+    /// Convenient for one-off checks and tests. Anything scanning a frame should build a `Matcher`
+    /// once and use that instead — see below for why.
     func matches(r: Double, g: Double, b: Double) -> Bool {
-        switch space {
-        case .hsv:
-            let hsv = BallColor.rgbToHSV(r, g, b)
-            return matches(h: hsv.h, s: hsv.s, v: hsv.v)
-        case .chroma:
-            let sample = BallColor.rgbToChroma(r, g, b)
-            let reference = chroma
-            // A plain distance in the chroma plane. Brightness is deliberately absent: it's what
-            // shade, glare and motion blur all change, and none of them change the ball's colour.
-            return hypot(sample.cb - reference.cb, sample.cr - reference.cr) <= chromaTol
+        matcher.matches(r: r, g: g, b: b)
+    }
+
+    /// The profile flattened into the handful of numbers a pixel test actually needs.
+    ///
+    /// `matches(r:g:b:)` reads as cheap and is not. In `.chroma` it evaluates `chroma`, which
+    /// converts the calibrated HSV to RGB and then to chroma — on every call, to arrive at the same
+    /// two constants. The detector calls it once per sampled pixel, so a single frame redoes that
+    /// conversion tens of thousands of times. Hoisting it out of the loop is the difference between
+    /// the scan costing a few milliseconds and costing tens.
+    struct Matcher {
+        private let space: ColourSpace
+        // Chroma: the reference point, and the tolerance pre-squared.
+        private let refCb, refCr, chromaTolSquared: Double
+        // HSV: the calibrated colour and its per-channel tolerances.
+        private let hue, saturation, brightness, hueTol, satTol, valTol: Double
+        /// A near-grey ball has no stable hue, so the hue test is dropped rather than failed.
+        private let ignoreHue: Bool
+
+        init(_ profile: BallProfile) {
+            space = profile.space
+            let reference = profile.chroma
+            refCb = reference.cb
+            refCr = reference.cr
+            chromaTolSquared = profile.chromaTol * profile.chromaTol
+            hue = profile.hue
+            saturation = profile.saturation
+            brightness = profile.brightness
+            hueTol = profile.hueTol
+            satTol = profile.satTol
+            valTol = profile.valTol
+            ignoreHue = profile.saturation < 0.2
+        }
+
+        @inline(__always)
+        func matches(r: Double, g: Double, b: Double) -> Bool {
+            switch space {
+            case .chroma:
+                // `rgbToChroma` inlined, then a squared distance against the squared tolerance.
+                // Comparing squares asks exactly the same question as comparing lengths and skips a
+                // square root on every pixel in the frame.
+                //
+                // Brightness is deliberately absent: it's what shade, glare and motion blur all
+                // change, and none of them change the ball's colour.
+                let y = 0.299 * r + 0.587 * g + 0.114 * b
+                let denominator = max(y, 0.04)
+                let dcb = (b - y) * 0.564 / denominator - refCb
+                let dcr = (r - y) * 0.713 / denominator - refCr
+                return dcb * dcb + dcr * dcr <= chromaTolSquared
+
+            case .hsv:
+                let hsv = BallColor.rgbToHSV(r, g, b)
+                if !ignoreHue {
+                    var dh = abs(hsv.h - hue)
+                    if dh > 0.5 { dh = 1 - dh }   // hue is a circle
+                    guard dh <= hueTol else { return false }
+                }
+                return abs(hsv.s - saturation) <= satTol && abs(hsv.v - brightness) <= valTol
+            }
         }
     }
+
+    /// Build once per scan, not once per pixel.
+    var matcher: Matcher { Matcher(self) }
 
     func matches(h: Double, s: Double, v: Double) -> Bool {
         // For a near-grey/white ball, hue is unstable — match on saturation + brightness instead.

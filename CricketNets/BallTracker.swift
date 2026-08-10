@@ -47,8 +47,18 @@ struct BallTracker {
     /// Give up the lock if nothing has been seen for this long; the prediction goes stale fast.
     var maxCoastSeconds: TimeInterval = 0.15
 
-    /// Sampling stride inside the window. Finer than the global scan because the area is small.
+    /// Finest sampling stride inside the window.
     var trackingStep = 3
+
+    /// Roughly how many samples should land across the ball's diameter inside the window.
+    ///
+    /// The window is measured in ball radii, so its area grows with the square of the ball's
+    /// apparent size. At a fixed stride the sample count does too, and a ball held near the camera
+    /// ends up costing *more* samples than a full-frame scan — while buying nothing, because what
+    /// decides whether the blob is found is how many samples land on the ball, not how many land
+    /// around it. Pinning that number instead keeps a follow the same cost at any distance, and a
+    /// cheap follow is most of what keeps the drawn overlay close to live.
+    var samplesAcrossBall = 12
 
     /// Sampling stride for the full-frame scan.
     ///
@@ -127,10 +137,15 @@ struct BallTracker {
         // here rather than left as "the biggest one". A wide window with a loose gate routinely
         // contains something larger than the ball; asking for the *nearest blob of a plausible size*
         // steps over that instead of grabbing it and then throwing the whole frame away.
+        // Stride scaled to the ball, floored at `trackingStep` so a small distant ball is still
+        // sampled as finely as it ever was. See `samplesAcrossBall`.
+        let radiusPx = last.radiusNormalized * Double(CVPixelBufferGetWidth(buffer))
+        let step = max(trackingStep, Int(radiusPx * 2 / Double(samplesAcrossBall)))
+
         guard let found = BallDetector.detect(in: buffer,
                                               profile: profile.loosened(by: trackingTolerance),
                                               region: window,
-                                              step: trackingStep,
+                                              step: step,
                                               minPixels: 3,
                                               preferring: .nearest(to: predicted,
                                                                    radii: plausibleRadii(around: last)))

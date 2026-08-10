@@ -104,7 +104,9 @@ enum BallDetector {
             let rows = (bounds.y1 - bounds.y0) / step + 1
             guard cols > 2, rows > 2 else { return nil }
 
-            // 1. Binary mask of ball-coloured samples.
+            // 1. Binary mask of ball-coloured samples. The matcher is built here, outside the loop —
+            //    building it per pixel is what it costs if `profile.matches` is called directly.
+            let matcher = profile.matcher
             var mask = [Bool](repeating: false, count: cols * rows)
             var totalMatched = 0
             for row in 0..<rows {
@@ -114,7 +116,7 @@ enum BallDetector {
                     let x = bounds.x0 + col * step
                     guard x <= bounds.x1 else { break }
                     let (r, g, b) = reader.rgb(x: x, y: y)
-                    if profile.matches(r: r, g: g, b: b) {
+                    if matcher.matches(r: r, g: g, b: b) {
                         mask[row * cols + col] = true
                         totalMatched += 1
                     }

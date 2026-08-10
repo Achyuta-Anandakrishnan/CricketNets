@@ -2,6 +2,23 @@ import SwiftUI
 import ARKit
 import CoreVideo
 
+/// Where to draw the ring, and nothing else.
+///
+/// Split out from `BallTrackerModel` because it is the only state that has to keep up with the
+/// camera. Everything else on the screen is text and controls a person reads at reading speed, and
+/// lumping them together means a new detection invalidates the sliders, the picker and the swatch
+/// sixty times a second.
+struct BallSighting: Equatable {
+    var detection: BallDetector.Detection?
+    /// Maps captured-image normalized coordinates onto the preview. See `BallTrackerModel`.
+    var transform: CGAffineTransform = .identity
+}
+
+/// Publishes `BallSighting` on its own, so only the ring redraws when it changes.
+final class BallSightingState: ObservableObject {
+    @Published fileprivate(set) var current = BallSighting()
+}
+
 /// Runs `BallDetector` on every ARKit frame and draws what it finds. Nothing else.
 ///
 /// No trajectory, no parabola, no shots, no scoring, no cooldown. Just: hold the ball up, and see
@@ -35,20 +52,31 @@ final class BallTrackerModel: NSObject, ObservableObject, ARSessionDelegate {
     let isSupported = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
     let session = ARSession()
 
-    /// Maps captured-image normalized coordinates onto the preview.
+    /// The ring's position, published separately and at frame rate.
     ///
-    /// ARKit's `capturedImage` is camera-native landscape while the preview is rendered portrait,
-    /// so image x and y do not correspond to view x and y — drawing an overlay straight from image
-    /// coordinates makes it travel across the screen at right angles to the thing it's tracking.
-    /// `ARFrame.displayTransform` fixes the rotation *and* the aspect-fill crop, which a hardcoded
-    /// 90° rotation would leave offset.
+    /// It carries a display transform because ARKit's `capturedImage` is camera-native landscape
+    /// while the preview is rendered portrait, so image x and y do not correspond to view x and y —
+    /// drawing an overlay straight from image coordinates makes it travel across the screen at right
+    /// angles to the thing it's tracking. `ARFrame.displayTransform` fixes the rotation *and* the
+    /// aspect-fill crop, which a hardcoded 90° rotation would leave offset.
     ///
-    /// Only the overlay needs this. The detection and depth lookups all work in captured-image
-    /// space against intrinsics and a depth map in that same space, so they stay self-consistent.
-    @Published private(set) var displayTransform: CGAffineTransform = .identity
+    /// Only the overlay needs it. The detection and depth lookups all work in captured-image space
+    /// against intrinsics and a depth map in that same space, so they stay self-consistent.
+    let sighting = BallSightingState()
 
     private let captureID = UUID()
     private let queue = DispatchQueue(label: "cricketnets.balltracker")
+
+    /// Set on the frame queue, cleared on the main thread, so it takes a lock like `viewport`.
+    private let slotLock = NSLock()
+    private var _ringUpdateInFlight = false
+
+    /// Frame timestamp of the last readout update, and how often to send another. Queue-confined.
+    private var lastReadoutTime: TimeInterval = 0
+    private let readoutInterval: TimeInterval = 0.1
+    /// Counted here rather than on the main thread, so throttling the readout doesn't lose frames.
+    private var seenOnQueue = 0
+    private var withBallOnQueue = 0
 
     /// Written by the view, read on the frame queue.
     private let viewportLock = NSLock()
@@ -111,9 +139,8 @@ final class BallTrackerModel: NSObject, ObservableObject, ARSessionDelegate {
         session.delegate = self
         session.run(config, options: [.resetTracking, .removeExistingAnchors])
         isRunning = true
-        framesSeen = 0
-        framesWithBall = 0
         lastError = nil
+        resetCounts()
     }
 
     @MainActor
@@ -127,6 +154,11 @@ final class BallTrackerModel: NSObject, ObservableObject, ARSessionDelegate {
     func resetCounts() {
         framesSeen = 0
         framesWithBall = 0
+        queue.async { [weak self] in
+            self?.seenOnQueue = 0
+            self?.withBallOnQueue = 0
+            self?.lastReadoutTime = 0
+        }
     }
 
     // MARK: Frame handling (queue)
@@ -141,7 +173,7 @@ final class BallTrackerModel: NSObject, ObservableObject, ARSessionDelegate {
 
         guard let profile = queueProfile else {
             publish(nil, optical: 0, lidar: 0, transform: transform, followed: false,
-                    error: "No ball calibrated — calibrate a ball first.")
+                    error: "No ball calibrated — calibrate a ball first.", time: frame.timestamp)
             return
         }
 
@@ -168,25 +200,99 @@ final class BallTrackerModel: NSObject, ObservableObject, ARSessionDelegate {
         }
 
         publish(found, optical: optical, lidar: lidar, transform: transform,
-                followed: hit?.followed ?? false, error: nil)
+                followed: hit?.followed ?? false, error: nil, time: frame.timestamp)
     }
 
+    /// Hand the frame's results to the main thread — the ring as fast as the main thread will take
+    /// it, the readouts far more slowly.
     private func publish(_ found: BallDetector.Detection?,
                          optical: Double, lidar: Double,
-                         transform: CGAffineTransform, followed: Bool, error: String?) {
+                         transform: CGAffineTransform, followed: Bool, error: String?,
+                         time: TimeInterval) {
+        // `DispatchQueue.main.async` queues without bound, so posting one hop per frame turns any
+        // main-thread slowness into permanent lag: the backlog never drains while the camera is
+        // running, and the ring is drawn from a detection several frames old for as long as the
+        // screen is open. Skipping while a hop is outstanding *drops* the frames the main thread
+        // couldn't take instead of queueing them, so what reaches the screen is always the newest
+        // result rather than the oldest unshown one.
+        if claimRingSlot() {
+            let next = BallSighting(detection: found, transform: transform)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                sighting.current = next
+                releaseRingSlot()
+            }
+        }
+
+        // The readouts are text, and text is read at reading speed. Publishing them every frame
+        // re-renders the header, the panel, the sliders and the swatch sixty times a second, which
+        // is most of what leaves the main thread with no time for the ring.
+        seenOnQueue += 1
+        if found != nil { withBallOnQueue += 1 }
+        guard time - lastReadoutTime >= readoutInterval else { return }
+        lastReadoutTime = time
+
+        let seen = seenOnQueue, withBall = withBallOnQueue
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            framesSeen += 1
+            framesSeen = seen
+            framesWithBall = withBall
             detection = found
-            displayTransform = transform
             lastError = error
             wasFollowed = followed
             if found != nil {
-                framesWithBall += 1
                 opticalDistance = optical
                 lidarDistance = lidar
             }
         }
+    }
+
+    /// Take the single ring-update slot, or report that one is already outstanding.
+    private func claimRingSlot() -> Bool {
+        slotLock.lock(); defer { slotLock.unlock() }
+        if _ringUpdateInFlight { return false }
+        _ringUpdateInFlight = true
+        return true
+    }
+
+    private func releaseRingSlot() {
+        slotLock.lock(); _ringUpdateInFlight = false; slotLock.unlock()
+    }
+}
+
+/// A ring drawn where the ball was found, at the size it was found.
+///
+/// Both the centre and the radius go through the display transform: the rotation turns a horizontal
+/// offset in the image into a vertical one on screen, so measuring the radius after transforming is
+/// the only way to get it right under aspect-fill scaling.
+///
+/// Its own view, observing only `BallSightingState`, so a detection arriving at frame rate redraws
+/// this circle and leaves the rest of the screen alone.
+private struct BallRing: View {
+    @ObservedObject var state: BallSightingState
+
+    var body: some View {
+        GeometryReader { geo in
+            if let d = state.current.detection {
+                let t = state.current.transform
+                let c = d.center.applying(t)
+                let edge = CGPoint(x: d.center.x + d.radiusNormalized, y: d.center.y).applying(t)
+
+                let center = CGPoint(x: c.x * geo.size.width, y: c.y * geo.size.height)
+                let edgePoint = CGPoint(x: edge.x * geo.size.width, y: edge.y * geo.size.height)
+                let radius = max(12, hypot(edgePoint.x - center.x, edgePoint.y - center.y))
+
+                ZStack {
+                    Circle()
+                        .stroke(d.looksLikeABall ? Color.green : Color.orange, lineWidth: 3)
+                        .frame(width: radius * 2, height: radius * 2)
+                    Circle().fill(.white).frame(width: 5, height: 5)
+                }
+                .position(center)
+            }
+        }
+        .allowsHitTesting(false)
+        .ignoresSafeArea()
     }
 }
 
@@ -227,34 +333,7 @@ struct BallTrackerView: View {
         .onDisappear { model.stop() }
     }
 
-    /// A ring drawn where the ball was found, at the size it was found.
-    ///
-    /// Both the centre and the radius go through the display transform: the rotation turns a
-    /// horizontal offset in the image into a vertical one on screen, so measuring the radius after
-    /// transforming is the only way to get it right under aspect-fill scaling.
-    private var overlay: some View {
-        GeometryReader { geo in
-            if let d = model.detection {
-                let t = model.displayTransform
-                let c = d.center.applying(t)
-                let edge = CGPoint(x: d.center.x + d.radiusNormalized, y: d.center.y).applying(t)
-
-                let center = CGPoint(x: c.x * geo.size.width, y: c.y * geo.size.height)
-                let edgePoint = CGPoint(x: edge.x * geo.size.width, y: edge.y * geo.size.height)
-                let radius = max(12, hypot(edgePoint.x - center.x, edgePoint.y - center.y))
-
-                ZStack {
-                    Circle()
-                        .stroke(d.looksLikeABall ? Color.green : Color.orange, lineWidth: 3)
-                        .frame(width: radius * 2, height: radius * 2)
-                    Circle().fill(.white).frame(width: 5, height: 5)
-                }
-                .position(center)
-            }
-        }
-        .allowsHitTesting(false)
-        .ignoresSafeArea()
-    }
+    private var overlay: some View { BallRing(state: model.sighting) }
 
     private var header: some View {
         HStack(alignment: .top) {
