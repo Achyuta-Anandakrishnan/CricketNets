@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Cricket Nets — Scoring Prototype</title>
+<link rel="stylesheet" href="styles.css">
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.0/dist/ort.min.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div>
+    <h1>🏏 Cricket Nets Scoring</h1>
+    <p class="sub">10-over match &middot; camera ball tracking &middot; web prototype</p>
+  </div>
+  <div class="topbar-actions">
+    <button id="btn-camera" class="btn primary">Start camera</button>
+    <button id="btn-sim" class="btn">Simulation mode</button>
+    <button id="btn-new-match" class="btn danger-outline">New match</button>
+  </div>
+</header>
+
+<nav class="tabs" role="tablist">
+  <button class="tab active" data-tab="score" role="tab">Score</button>
+  <button class="tab" data-tab="camera" role="tab">Camera &amp; tracking</button>
+  <button class="tab" data-tab="field" role="tab">Field setup</button>
+  <button class="tab" data-tab="speed" role="tab">Speed lab</button>
+  <button class="tab" data-tab="scorecard" role="tab">Scorecard</button>
+</nav>
+
+<main>
+  <!-- ============ SCORE TAB ============ -->
+  <section id="tab-score" class="panel active">
+    <div class="scoreboard">
+      <div class="score-main">
+        <div class="team-line">
+          <label>Team A</label>
+          <input id="team-a-name" value="Team A" aria-label="Team A name">
+        </div>
+        <div class="big-score"><span id="score-runs">0</span>/<span id="score-wkts">0</span></div>
+        <div class="score-meta">
+          <span>Overs <b id="score-overs">0.0</b> / 10</span>
+          <span>RR <b id="score-rr">0.00</b></span>
+          <span id="chase-line" class="chase hidden">Target <b id="chase-target">–</b> &middot; need <b id="chase-need">–</b> off <b id="chase-balls">–</b> balls</span>
+        </div>
+        <div class="batters">
+          <div>Striker: <b id="striker-name">Batter 1</b> <span id="striker-runs">0 (0)</span></div>
+          <div>Non-striker: <b id="nonstriker-name">Batter 2</b> <span id="nonstriker-runs">0 (0)</span></div>
+        </div>
+      </div>
+      <div class="score-side">
+        <div class="innings-state" id="innings-state">1st innings — Team A batting</div>
+        <div class="last-ball">Last ball: <b id="last-ball">–</b></div>
+        <div class="this-over">This over: <span id="this-over">–</span></div>
+        <button id="btn-undo" class="btn">↩ Undo last ball</button>
+        <button id="btn-end-innings" class="btn">End innings</button>
+      </div>
+    </div>
+
+    <div class="scoring-pad">
+      <h2>Score this ball</h2>
+      <p class="hint">Tap the outcome, or let the camera + field auto-score it and confirm below.</p>
+      <div class="run-grid">
+        <button class="run-btn" data-runs="0">0 · dot</button>
+        <button class="run-btn" data-runs="1">1</button>
+        <button class="run-btn" data-runs="2">2</button>
+        <button class="run-btn" data-runs="3">3</button>
+        <button class="run-btn four" data-runs="4">4</button>
+        <button class="run-btn six" data-runs="6">6</button>
+      </div>
+      <div class="extra-grid">
+        <button class="btn" id="btn-wicket">Wicket (W)</button>
+        <button class="btn" id="btn-wide">Wide (+1)</button>
+        <button class="btn" id="btn-noball">No-ball (+1)</button>
+        <button class="btn" id="btn-bye">Bye / leg-bye</button>
+      </div>
+      <div id="auto-suggest" class="auto-suggest hidden">
+        <span>Camera suggests: <b id="auto-suggest-text">–</b></span>
+        <button id="btn-accept-auto" class="btn primary">Accept</button>
+        <button id="btn-dismiss-auto" class="btn">Dismiss</button>
+      </div>
+    </div>
+
+    <div class="over-log">
+      <h2>Over-by-over log</h2>
+      <div id="over-log-list" class="over-log-list"><p class="muted">No balls bowled yet.</p></div>
+    </div>
+
+    <div class="wagon">
+      <h2>Wagon wheel</h2>
+      <canvas id="wagon-canvas" width="360" height="360"></canvas>
+      <p class="muted">Dots mark where each scoring shot landed. 4s and 6s are ringed.</p>
+    </div>
+  </section>
+
+  <!-- ============ CAMERA TAB ============ -->
+  <section id="tab-camera" class="panel">
+    <h2>Camera &amp; ball tracking</h2>
+    <p class="hint">
+      Point the camera down the net at the crease. The pipeline runs on a reduced-resolution
+      frame so it stays near <b>~0.6&nbsp;ms/frame</b> on a modern phone.
+    </p>
+    <div class="camera-wrap">
+      <video id="video" playsinline muted autoplay></video>
+      <canvas id="track-canvas" width="640" height="360"></canvas>
+      <div id="track-overlay" class="track-overlay">Camera off</div>
+    </div>
+    <div class="camera-controls">
+      <button id="btn-cal-bg" class="btn">1 · Capture empty net</button>
+      <button id="btn-cal-ball" class="btn" disabled>2 · Hold ball at crease, then tap it</button>
+      <button id="btn-stop-cam" class="btn" disabled>Stop camera</button>
+    </div>
+    <div class="camera-controls">
+      <label>Detector
+        <select id="detector-mode">
+          <option value="colour">Colour blob (M1)</option>
+          <option value="motion">Motion mask — white ball</option>
+          <option value="heatmap">3-frame heatmap (stand-in, not trained weights)</option>
+          <option value="yolo">YOLOv8 — trained cricket-ball model</option>
+          <option value="hybrid">Hybrid (colour + motion + heatmap)</option>
+        </select>
+      </label>
+      <span id="detector-status" class="muted">Detector: colour</span>
+    </div>
+    <p class="hint">
+      YOLOv8 mode loads <code>models/best.onnx</code> (converted from the
+      Hugging Face YOLOv8 cricket-ball weights) via ONNX Runtime Web.
+      If the model is not loaded it says so and falls back to colour —
+      it never fakes a detection. After 3 YOLO misses in a row it also
+      falls back to colour for that frame, same as the iOS router.
+    </p>
+    <p class="hint">
+      Tap the ball in the video to lock its exact colour + size. Colour is matched in HSV with
+      luma normalisation, so changing light doesn't break the lock.
+    </p>
+    <div class="cal-status">
+      <div>Background: <b id="cal-bg-status">not captured</b></div>
+      <div>Ball colour: <b id="cal-ball-status">not locked</b></div>
+      <div>Ball size (px @ reduced res): <b id="cal-size-status">–</b></div>
+      <div>Requested frame rate: <b id="cam-fps-req">–</b></div>
+      <div>Measured: <b id="cam-fps">–</b> fps &middot; <b id="cam-ms">–</b> ms/frame</div>
+      <div>Detections: <b id="cam-detections">0</b> &middot; last speed <b id="cam-speed">–</b></div>
+    </div>
+    <div id="cam-note" class="note hidden"></div>
+    <details class="pipeline">
+      <summary>How the CV pipeline works</summary>
+      <ol>
+        <li><b>Background subtraction</b> — the captured empty-net frame is subtracted from each
+            new frame, so only things that moved (the ball) light up.</li>
+        <li><b>Colour blob</b> — pixels matching the locked ball colour in HSV (luma-normalised)
+            are grouped into connected blobs; the biggest plausible blob is the ball.</li>
+        <li><b>Motion-blur streak</b> — fast balls smear into a streak, not a circle. The streak's
+            long axis gives direction and its length gives speed.</li>
+        <li><b>Prediction</b> — a constant-velocity predictor bridges frames where the ball is
+            missed, so one dropped frame doesn't lose the track.</li>
+        <li><b>Reduced resolution</b> — all of this runs at 320&times;180, which is why it costs
+            ~0.6&nbsp;ms/frame instead of ~10&nbsp;ms at full res.</li>
+      </ol>
+    </details>
+  </section>
+
+  <!-- ============ FIELD TAB ============ -->
+  <section id="tab-field" class="panel">
+    <h2>Field setup</h2>
+    <p class="hint">Drag fielders around the oval. The auto-scorer uses where the ball ends up
+      relative to the field and the boundary.</p>
+    <div class="field-controls">
+      <label>Preset
+        <select id="field-preset">
+          <option value="standard">Standard</option>
+          <option value="attacking">Attacking</option>
+          <option value="defensive">Defensive</option>
+          <option value="spread">Spread</option>
+        </select>
+      </label>
+      <label>Batter
+        <select id="handedness">
+          <option value="right">Right-handed</option>
+          <option value="left">Left-handed</option>
+        </select>
+      </label>
+      <label>Boundary (m)
+        <input id="boundary-size" type="number" min="40" max="90" value="65">
+      </label>
+      <button id="btn-reset-field" class="btn">Reset field</button>
+    </div>
+    <div class="field-wrap">
+      <canvas id="field-canvas" width="640" height="480"></canvas>
+    </div>
+    <p class="hint">Auto-score rules: ball crosses the boundary in the air = <b>6</b>; bounces
+      then crosses = <b>4</b>; lands in a gap = <b>2–3</b>; goes straight to a fielder = <b>0–1</b>.
+      Wickets, wides and no-balls are always manual buttons.</p>
+  </section>
+
+  <!-- ============ SPEED LAB TAB ============ -->
+  <section id="tab-speed" class="panel">
+    <h2>Speed lab</h2>
+    <p class="hint">
+      Throw (simulate) balls at a set speed and see what the tracker actually catches.
+      The ball crosses ~3&nbsp;m of visible flight in the nets.
+    </p>
+    <div class="speed-controls">
+      <label>Ball speed (km/h)
+        <input id="speed-input" type="range" min="60" max="160" step="5" value="90">
+        <b id="speed-value">90 km/h</b>
+      </label>
+      <button id="btn-throw" class="btn primary">Throw ball</button>
+      <button id="btn-throw-burst" class="btn">Throw 10 balls</button>
+    </div>
+    <div class="speed-wrap">
+      <canvas id="speed-canvas" width="640" height="360"></canvas>
+    </div>
+    <div class="speed-stats">
+      <div>Peak speed seen: <b id="speed-peak">–</b></div>
+      <div>Detections this throw: <b id="speed-detections">–</b></div>
+      <div>Camera: <b id="speed-fps">–</b> fps &middot; <b id="speed-ms">–</b> ms/frame</div>
+      <div>Frames caught: <b id="speed-frames">–</b></div>
+    </div>
+    <h3>Frames caught vs speed</h3>
+    <table class="frames-table" id="frames-table">
+      <thead><tr><th>Speed</th><th>60 fps</th><th>120 fps</th><th>240 fps</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <p class="hint">
+      Honest limits (3&nbsp;m visible flight): 60&nbsp;fps is reliable to ~81&nbsp;km/h and usable
+      to ~130&nbsp;km/h; 30&nbsp;fps roughly halves that. Full-pace bowling needs the native
+      high-frame-rate build — the browser can't sustain 240&nbsp;fps capture on most phones.
+    </p>
+  </section>
+
+  <!-- ============ SCORECARD TAB ============ -->
+  <section id="tab-scorecard" class="panel">
+    <h2>Scorecard</h2>
+    <div id="scorecard-body"></div>
+    <h3>Match result</h3>
+    <p id="match-result" class="muted">Match in progress.</p>
+  </section>
+</main>
+
+<footer>
+  <p class="muted">
+    Web prototype — quick-test / demo companion to the native iOS app.
+    No data leaves this page; no APIs, no keys, no accounts.
+    On a real iPhone the native app uses ARKit <code>sceneDepth</code> for LiDAR;
+    a browser cannot pull raw LiDAR, so this page uses the camera + simulation instead.
+  </p>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

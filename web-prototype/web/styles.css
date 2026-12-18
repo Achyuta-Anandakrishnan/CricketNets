@@ -1,0 +1,202 @@
+/* Cricket Nets Scoring — web prototype. Plain CSS, no frameworks, no CDN. */
+
+:root {
+  --green: #1b5e20;
+  --green-light: #e8f5e9;
+  --accent: #2e7d32;
+  --gold: #f9a825;
+  --red: #c62828;
+  --ink: #1a1a1a;
+  --muted: #666;
+  --line: #ddd;
+  --card: #fff;
+  --bg: #f5f5f0;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+  line-height: 1.45;
+}
+
+.topbar {
+  background: var(--green);
+  color: #fff;
+  padding: 12px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+}
+.topbar h1 { margin: 0; font-size: 1.35rem; }
+.topbar .sub { margin: 2px 0 0; opacity: 0.85; font-size: 0.9rem; }
+.topbar-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+.tabs {
+  display: flex;
+  gap: 4px;
+  padding: 8px 12px 0;
+  overflow-x: auto;
+  background: var(--green-light);
+}
+.tab {
+  border: 1px solid var(--line);
+  border-bottom: none;
+  background: #fff;
+  padding: 8px 16px;
+  border-radius: 8px 8px 0 0;
+  cursor: pointer;
+  font-size: 0.95rem;
+  white-space: nowrap;
+}
+.tab.active { background: var(--green); color: #fff; border-color: var(--green); }
+
+main { padding: 16px; max-width: 960px; margin: 0 auto; }
+.panel { display: none; }
+.panel.active { display: block; }
+.panel h2 { margin-top: 4px; }
+
+.btn {
+  border: 1px solid var(--line);
+  background: #fff;
+  padding: 8px 14px;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 0.95rem;
+}
+.btn:hover { background: #eee; }
+.btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.btn.primary:hover { background: #256b29; }
+.btn.danger-outline { background: transparent; color: #ffcdd2; border-color: #ffcdd2; }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.hidden { display: none !important; }
+.muted { color: var(--muted); }
+.hint { color: var(--muted); font-size: 0.92rem; }
+
+/* --- Scoreboard --- */
+.scoreboard {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 16px;
+}
+.score-main { flex: 1 1 300px; }
+.team-line label { font-size: 0.85rem; color: var(--muted); display: block; }
+.team-line input {
+  border: none; border-bottom: 1px solid var(--line);
+  font-size: 1rem; font-weight: 600; padding: 2px 0; width: 160px;
+}
+.big-score { font-size: 3rem; font-weight: 800; line-height: 1.1; }
+.score-meta { display: flex; flex-wrap: wrap; gap: 14px; margin: 6px 0; }
+.chase { color: var(--red); }
+.batters { font-size: 0.95rem; display: grid; gap: 2px; }
+.score-side {
+  flex: 0 1 220px; display: flex; flex-direction: column; gap: 8px; align-items: stretch;
+}
+.innings-state { font-weight: 600; }
+
+/* --- Scoring pad --- */
+.scoring-pad, .over-log, .wagon, .cal-status, .note, .pipeline {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 16px;
+  margin-top: 16px;
+}
+.run-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin: 10px 0;
+}
+.run-btn {
+  padding: 16px 8px;
+  font-size: 1.1rem;
+  font-weight: 700;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fafafa;
+  cursor: pointer;
+}
+.run-btn:hover { background: var(--green-light); }
+.run-btn.four { background: #fff8e1; border-color: var(--gold); }
+.run-btn.six { background: #e8f5e9; border-color: var(--accent); }
+.extra-grid { display: flex; flex-wrap: wrap; gap: 8px; }
+.auto-suggest {
+  margin-top: 12px;
+  background: var(--green-light);
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+}
+
+.over-log-list { display: grid; gap: 6px; }
+.over-row { display: flex; gap: 10px; font-size: 0.95rem; }
+.over-row b { min-width: 64px; }
+.over-row .balls { font-family: ui-monospace, Menlo, monospace; }
+
+/* --- Camera --- */
+.camera-wrap {
+  position: relative;
+  background: #000;
+  border-radius: 12px;
+  overflow: hidden;
+  aspect-ratio: 16 / 9;
+}
+.camera-wrap video, .camera-wrap canvas {
+  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
+}
+.camera-wrap canvas { pointer-events: none; }
+.track-overlay {
+  position: absolute; left: 10px; top: 10px;
+  background: rgba(0,0,0,0.65); color: #fff;
+  padding: 4px 10px; border-radius: 6px; font-size: 0.9rem;
+}
+.camera-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.cal-status { display: grid; gap: 4px; }
+.note {
+  background: #fff8e1; border-color: var(--gold);
+}
+.pipeline summary { cursor: pointer; font-weight: 600; }
+
+/* --- Field --- */
+.field-controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin: 10px 0; }
+.field-controls label { display: grid; gap: 2px; font-size: 0.9rem; }
+.field-controls select, .field-controls input {
+  padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; font-size: 0.95rem;
+}
+.field-wrap, .speed-wrap {
+  background: var(--card); border: 1px solid var(--line);
+  border-radius: 12px; padding: 8px;
+}
+.field-wrap canvas, .speed-wrap canvas { width: 100%; height: auto; display: block; border-radius: 8px; }
+
+/* --- Speed lab --- */
+.speed-controls { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; margin: 10px 0; }
+.speed-controls label { display: flex; gap: 10px; align-items: center; }
+.speed-stats { display: grid; gap: 4px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin-top: 12px; }
+.frames-table { width: 100%; border-collapse: collapse; background: var(--card); margin-top: 8px; }
+.frames-table th, .frames-table td { border: 1px solid var(--line); padding: 6px 10px; text-align: center; }
+.frames-table th { background: var(--green-light); }
+
+/* --- Scorecard --- */
+#scorecard-body table { width: 100%; border-collapse: collapse; background: var(--card); }
+#scorecard-body th, #scorecard-body td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; }
+#scorecard-body th { background: var(--green-light); }
+
+footer { max-width: 960px; margin: 0 auto; padding: 8px 16px 32px; font-size: 0.88rem; }
+footer code { background: #eee; padding: 1px 5px; border-radius: 4px; }
+
+@media (max-width: 600px) {
+  .big-score { font-size: 2.4rem; }
+  .run-grid { grid-template-columns: repeat(3, 1fr); }
+}

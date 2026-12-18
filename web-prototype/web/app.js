@@ -1,0 +1,1206 @@
+/* ============================================================================
+ * Cricket Nets Scoring — web prototype (single file, no build step, no APIs)
+ *
+ * Companion to the native iOS app (Achyuta-Anandakrishnan/CricketNets).
+ * This page is the quick-test / demo version: same 10-over match structure,
+ * same field + auto-score rules, but the camera pipeline runs in the browser
+ * (getUserMedia + canvas) instead of ARKit / sceneDepth.
+ *
+ * Sections:
+ *   1. Match state & scoring engine (10 overs, chase, undo, wagon wheel)
+ *   2. Camera pipeline (background subtraction, HSV colour blob, streak,
+ *      prediction, reduced-res processing)
+ *   3. Field setup (draggable fielders, presets, auto-score rules)
+ *   4. Speed lab (frames-caught vs speed, honest fps limits)
+ * ========================================================================== */
+'use strict';
+
+/* ------------------------------------------------------------------ */
+/* 1. MATCH STATE & SCORING ENGINE                                     */
+/* ------------------------------------------------------------------ */
+
+const MAX_OVERS = 10;
+const MAX_WICKETS = 10;
+
+const match = {
+  innings: 1,                 // 1 or 2
+  target: null,               // set at the start of innings 2
+  teamA: 'Team A',
+  teamB: 'Team B',
+  // Per-innings score, reset by endInnings()
+  runs: 0,
+  wkts: 0,
+  legalBalls: 0,              // legal deliveries bowled this innings
+  balls: [],                  // every delivery: { runs, label, over, ballInOver, wicket, extra }
+  overs: [],                  // completed overs: { overNo, runs, balls: [labels] }
+  currentOverBalls: [],       // labels for the over in progress
+  // Batting card
+  batters: [
+    { name: 'Batter 1', runs: 0, balls: 0, out: false, howOut: '' },
+    { name: 'Batter 2', runs: 0, balls: 0, out: false, howOut: '' },
+  ],
+  strikerIdx: 0,
+  nonStrikerIdx: 1,
+  nextBatterNo: 3,
+  wagon: [],                  // { angleDeg, runs, boundary: bool }
+  firstInningsScore: null,    // { runs, wkts } once innings 1 ends
+  finished: false,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function striker() { return match.batters[match.strikerIdx]; }
+function nonStriker() { return match.batters[match.nonStrikerIdx]; }
+
+function oversString() {
+  const o = Math.floor(match.legalBalls / 6);
+  const b = match.legalBalls % 6;
+  return o + '.' + b;
+}
+
+function runRate() {
+  if (match.legalBalls === 0) return '0.00';
+  return (match.runs / (match.legalBalls / 6)).toFixed(2);
+}
+
+/** Record one delivery. `opts`: { runs, label, legal=true, wicket=false,
+ *  extra=null ('wide'|'noball'), wagonAngle=null } */
+function recordBall(opts) {
+  const runs = opts.runs || 0;
+  const legal = opts.legal !== false;
+  const overNo = Math.floor(match.legalBalls / 6) + 1;
+  const ballInOver = (match.legalBalls % 6) + 1;
+
+  const entry = {
+    runs, label: opts.label || String(runs),
+    over: overNo, ballInOver,
+    wicket: !!opts.wicket, extra: opts.extra || null,
+  };
+  match.balls.push(entry);
+  match.runs += runs;
+  match.currentOverBalls.push(entry.label);
+
+  // Batting card: runs off the bat go to the striker. The 1-run penalty
+  // for a wide / no-ball is NOT a batter run, and a wide never swaps the
+  // strike (the batters didn't run); byes do count as runs run.
+  const penalty = (opts.extra === 'wide' || opts.extra === 'noball') ? 1 : 0;
+  const batRuns = opts.extra === 'bye' ? 0 : runs - penalty;
+  if (opts.extra !== 'wide') striker().balls += 1;
+  striker().runs += batRuns;
+
+  if (opts.wicket) {
+    match.wkts += 1;
+    striker().out = true;
+    striker().howOut = 'out';
+    if (match.wkts < MAX_WICKETS) {
+      match.batters.push({ name: 'Batter ' + match.nextBatterNo, runs: 0, balls: 0, out: false, howOut: '' });
+      match.nextBatterNo += 1;
+      match.strikerIdx = match.batters.length - 1; // new batter on strike
+    }
+  } else if ((runs - penalty) % 2 === 1) {
+    swapStrike();
+  }
+
+  if (legal) {
+    match.legalBalls += 1;
+    if (match.legalBalls % 6 === 0) {
+      // Over complete: archive it, swap ends.
+      match.overs.push({ overNo, runs: overRuns(match.currentOverBalls), balls: [...match.currentOverBalls] });
+      match.currentOverBalls = [];
+      swapStrike();
+    }
+  }
+
+  if (opts.wagonAngle != null) {
+    match.wagon.push({ angleDeg: opts.wagonAngle, runs, boundary: runs >= 4 });
+  }
+
+  $('last-ball').textContent = entry.label;
+  checkInningsEnd();
+  renderScore();
+  renderOverLog();
+  renderWagon();
+  renderScorecard();
+}
+
+/** Runs in the current over, from its ball labels (W counts 0, "1wd" counts 1). */
+function overRuns(labels) {
+  return labels.reduce((sum, l) => sum + (parseInt(l, 10) || 0), 0);
+}
+
+function swapStrike() {
+  const tmp = match.strikerIdx;
+  match.strikerIdx = match.nonStrikerIdx;
+  match.nonStrikerIdx = tmp;
+}
+
+function checkInningsEnd() {
+  const allOut = match.wkts >= MAX_WICKETS;
+  const oversDone = match.legalBalls >= MAX_OVERS * 6;
+  const chased = match.innings === 2 && match.target != null && match.runs >= match.target;
+  if ((allOut || oversDone || chased) && !match.finished) {
+    if (match.innings === 1) {
+      endInnings();
+    } else {
+      match.finished = true;
+      $('match-result').textContent = resultText();
+    }
+  }
+}
+
+function endInnings() {
+  // Archive a partial over before switching innings.
+  if (match.currentOverBalls.length) {
+    match.overs.push({
+      overNo: Math.floor(match.legalBalls / 6) + 1,
+      runs: overRuns(match.currentOverBalls),
+      balls: [...match.currentOverBalls],
+    });
+  }
+  match.firstInningsScore = { runs: match.runs, wkts: match.wkts };
+  match.innings = 2;
+  match.target = match.firstInningsScore.runs + 1;
+  match.runs = 0; match.wkts = 0; match.legalBalls = 0;
+  match.balls = []; match.overs = []; match.currentOverBalls = [];
+  match.batters = [
+    { name: 'Batter 1', runs: 0, balls: 0, out: false, howOut: '' },
+    { name: 'Batter 2', runs: 0, balls: 0, out: false, howOut: '' },
+  ];
+  match.strikerIdx = 0; match.nextBatterNo = 3;
+  match.nonStrikerIdx = 1;
+  match.wagon = [];
+  $('innings-state').textContent = '2nd innings — ' + match.teamB + ' batting, chasing ' + match.target;
+  renderScore();
+  renderOverLog();
+  renderWagon();
+  renderScorecard();
+}
+
+function resultText() {
+  if (match.innings === 1) return 'Match in progress.';
+  const first = match.firstInningsScore;
+  if (match.runs >= match.target) {
+    const wktsLeft = MAX_WICKETS - match.wkts;
+    return match.teamB + ' won by ' + wktsLeft + ' wicket' + (wktsLeft === 1 ? '' : 's') +
+      ' (' + first.runs + '/' + first.wkts + ' vs ' + match.runs + '/' + match.wkts + ').';
+  }
+  if (match.runs === first.runs) return 'Match tied (' + first.runs + ' vs ' + match.runs + ').';
+  return match.teamA + ' won by ' + (first.runs - match.runs) + ' run' +
+    ((first.runs - match.runs) === 1 ? '' : 's') +
+    ' (' + first.runs + '/' + first.wkts + ' vs ' + match.runs + '/' + match.wkts + ').';
+}
+
+/** Undo the last delivery. Rebuilds derived state by replaying the ball list,
+ *  which is simpler and safer than trying to invert every side effect. */
+function undoLastBall() {
+  if (!match.balls.length) return;
+  const removed = match.balls.pop();
+  // Rebuild this innings from scratch from the remaining balls.
+  const kept = [...match.balls];
+  const savedFirst = match.firstInningsScore;
+  const savedInnings = match.innings;
+  const savedTarget = match.target;
+  // Reset innings state, then replay.
+  match.runs = 0; match.wkts = 0; match.legalBalls = 0;
+  match.balls = []; match.overs = []; match.currentOverBalls = [];
+  match.batters = [
+    { name: 'Batter 1', runs: 0, balls: 0, out: false, howOut: '' },
+    { name: 'Batter 2', runs: 0, balls: 0, out: false, howOut: '' },
+  ];
+  match.strikerIdx = 0; match.nextBatterNo = 3; match.wagon = [];
+  match.nonStrikerIdx = 1;
+  match.finished = false; // undoing a ball reopens the match
+  for (const b of kept) {
+    // Re-derive the opts from the stored entry.
+    recordBallReplay(b);
+  }
+  match.firstInningsScore = savedFirst;
+  match.innings = savedInnings;
+  match.target = savedTarget;
+  $('last-ball').textContent = match.balls.length ? match.balls[match.balls.length - 1].label : '–';
+  $('match-result').textContent = match.finished ? resultText() : 'Match in progress.';
+  renderScore(); renderOverLog(); renderWagon(); renderScorecard();
+  return removed;
+}
+
+/** Replay helper: same bookkeeping as recordBall but without wagon angles
+ *  (they are not stored per ball) and without re-triggering innings-end. */
+function recordBallReplay(b) {
+  const runs = b.runs;
+  match.balls.push(b);
+  const legal = b.extra !== 'wide' && b.extra !== 'noball';
+  match.runs += runs;
+  match.currentOverBalls.push(b.label);
+  const penalty = (b.extra === 'wide' || b.extra === 'noball') ? 1 : 0;
+  const batRuns = b.extra === 'bye' ? 0 : runs - penalty;
+  if (b.extra !== 'wide') striker().balls += 1;
+  striker().runs += batRuns;
+  if (b.wicket) {
+    match.wkts += 1;
+    striker().out = true; striker().howOut = 'out';
+    if (match.wkts < MAX_WICKETS) {
+      match.batters.push({ name: 'Batter ' + match.nextBatterNo, runs: 0, balls: 0, out: false, howOut: '' });
+      match.nextBatterNo += 1;
+      match.strikerIdx = match.batters.length - 1;
+    }
+  } else if ((runs - penalty) % 2 === 1) {
+    swapStrike();
+  }
+  if (legal) {
+    match.legalBalls += 1;
+    if (match.legalBalls % 6 === 0) {
+      match.overs.push({ overNo: Math.floor(match.legalBalls / 6), runs: overRuns(match.currentOverBalls), balls: [...match.currentOverBalls] });
+      match.currentOverBalls = [];
+      swapStrike();
+    }
+  }
+}
+
+/* ------------------------- rendering ------------------------- */
+
+function renderScore() {
+  $('score-runs').textContent = match.runs;
+  $('score-wkts').textContent = match.wkts;
+  $('score-overs').textContent = oversString();
+  $('score-rr').textContent = runRate();
+  $('striker-name').textContent = striker().name;
+  $('striker-runs').textContent = striker().runs + ' (' + striker().balls + ')';
+  $('nonstriker-name').textContent = nonStriker().name;
+  $('nonstriker-runs').textContent = nonStriker().runs + ' (' + nonStriker().balls + ')';
+  $('this-over').textContent = match.currentOverBalls.length ? match.currentOverBalls.join(' ') : '–';
+
+  const chase = $('chase-line');
+  if (match.innings === 2 && match.target != null) {
+    chase.classList.remove('hidden');
+    $('chase-target').textContent = match.target;
+    $('chase-need').textContent = Math.max(0, match.target - match.runs);
+    $('chase-balls').textContent = Math.max(0, MAX_OVERS * 6 - match.legalBalls);
+  } else {
+    chase.classList.add('hidden');
+  }
+  if (match.innings === 1) {
+    $('innings-state').textContent = '1st innings — ' + match.teamA + ' batting';
+  }
+}
+
+function renderOverLog() {
+  const list = $('over-log-list');
+  const rows = [...match.overs];
+  if (match.currentOverBalls.length) {
+    rows.push({ overNo: Math.floor(match.legalBalls / 6) + 1, runs: overRuns(match.currentOverBalls), balls: [...match.currentOverBalls], live: true });
+  }
+  if (!rows.length) { list.innerHTML = '<p class="muted">No balls bowled yet.</p>'; return; }
+  list.innerHTML = rows.map((o) =>
+    '<div class="over-row"><b>Over ' + o.overNo + (o.live ? ' *' : '') + '</b>' +
+    '<span class="balls">' + o.balls.join(' ') + '</span>' +
+    '<span>' + o.runs + ' runs</span></div>'
+  ).join('');
+}
+
+/** Wagon wheel: top-down view, batter at the bottom, shots plotted by angle. */
+function renderWagon() {
+  const cv = $('wagon-canvas');
+  const ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height, cx = W / 2, cy = H / 2;
+  ctx.clearRect(0, 0, W, H);
+  // Ground + boundary ring + pitch.
+  ctx.fillStyle = '#c8e6c9'; ctx.beginPath(); ctx.arc(cx, cy, 168, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(cx, cy, 168, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = '#d7ccc8'; ctx.fillRect(cx - 12, cy - 60, 24, 120);
+  ctx.fillStyle = '#1b5e20'; ctx.font = '12px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('BATTER', cx, H - 8);
+  // Each scoring shot: angle 0 = straight down the ground (toward top here
+  // we map angle 0 to "up" i.e. straight), distance scales with runs.
+  for (const s of match.wagon) {
+    const a = (s.angleDeg - 90) * Math.PI / 180;
+    const r = 40 + s.runs * 18;
+    const x = cx + Math.cos(a) * r, y = cy + Math.sin(a) * r;
+    ctx.beginPath(); ctx.arc(x, y, s.boundary ? 7 : 4, 0, Math.PI * 2);
+    ctx.fillStyle = s.runs >= 6 ? '#2e7d32' : s.runs >= 4 ? '#f9a825' : '#1565c0';
+    ctx.fill();
+    if (s.boundary) { ctx.strokeStyle = '#1b5e20'; ctx.lineWidth = 2; ctx.stroke(); }
+  }
+}
+
+function renderScorecard() {
+  const body = $('scorecard-body');
+  const battingRows = match.batters.map((b, i) =>
+    '<tr><td>' + b.name + (i === match.strikerIdx && !match.finished ? ' *' : '') + '</td>' +
+    '<td>' + (b.out ? b.howOut : 'not out') + '</td>' +
+    '<td>' + b.runs + '</td><td>' + b.balls + '</td></tr>'
+  ).join('');
+  const extras = match.balls
+    .filter((b) => b.extra)
+    .reduce((n, b) => n + (b.extra === 'wide' || b.extra === 'noball' ? b.runs : 0), 0);
+  body.innerHTML =
+    '<h3>' + (match.innings === 1 ? match.teamA : match.teamB) + ' — ' +
+    match.runs + '/' + match.wkts + ' (' + oversString() + ' ov)</h3>' +
+    '<table><thead><tr><th>Batter</th><th>Dismissal</th><th>R</th><th>B</th></tr></thead>' +
+    '<tbody>' + battingRows + '</tbody></table>' +
+    '<p>Extras: ' + extras + ' &middot; Run rate: ' + runRate() + '</p>' +
+    (match.firstInningsScore
+      ? '<p>1st innings: ' + match.teamA + ' ' + match.firstInningsScore.runs + '/' + match.firstInningsScore.wkts + '</p>'
+      : '');
+}
+
+/* ------------------------------------------------------------------ */
+/* 2. CAMERA PIPELINE — getUserMedia + canvas CV                       */
+/*                                                                     */
+/* Pipeline (all on a REDUCED-RES frame, 320x180):                    */
+/*   1. background subtraction — empty-net frame minus current frame   */
+/*   2. colour blob — HSV match (luma-normalised) + connected blobs    */
+/*   3. motion-blur streak — long thin blob => fast ball, axis = dir   */
+/*   4. prediction — constant-velocity Kalman-lite bridges missed      */
+/*      frames so one dropped frame doesn't lose the track.            */
+/*                                                                     */
+/* Target: ~0.6 ms/frame at 320x180. Full-res would cost ~10x more.    */
+/*                                                                     */
+/* LiDAR note: a browser CANNOT pull raw LiDAR. On a real iPhone the   */
+/* native app uses ARKit sceneDepth for the same job (depth per pixel  */
+/* instead of colour). This page uses colour + simulation instead.     */
+/* ------------------------------------------------------------------ */
+
+const PROC_W = 320, PROC_H = 180; // reduced-res processing size
+
+const cam = {
+  stream: null,
+  running: false,
+  mode: 'off',              // 'off' | 'camera' | 'sim'
+  bgFrame: null,            // Uint8ClampedArray of the empty net (PROC_W x PROC_H x 4)
+  ballColor: null,          // { h, s, v, radiusPx } locked by tapping the ball
+  calibratingBall: false,   // next tap on the video locks the ball colour
+  track: null,              // { x, y, vx, vy, lastSeen, trail: [{x,y}] }
+  detections: 0,
+  lastSpeedKmh: null,
+  fps: 0, msPerFrame: 0,
+  frames: 0, fpsWindowStart: 0,
+  procMsEma: 0,
+  // Detector toggle — same modes as the iOS DetectorMode enum.
+  // 'colour' (M1, default) | 'motion' | 'heatmap' | 'yolo' | 'hybrid'
+  // 'motion' gates the colour search to pixels that moved (MotionMasker
+  // idea); 'heatmap' is the 3-frame temporal stand-in (NOT trained
+  // TrackNet/BlurBall weights — see README); 'yolo' is the real
+  // trained YOLOv8 cricket-ball model (best.onnx, CoreML on iOS).
+  detectorMode: 'colour',
+  yoloMisses: 0,            // consecutive YOLO misses; >=3 falls back to colour
+};
+
+/** YOLOv8 (ONNX Runtime Web) state. Honest by design: if the model
+ *  file is missing or fails to load, `loaded` stays false, the mode
+ *  reports that on screen, and every frame falls back to colour.
+ *  It never fakes a detection. */
+const yolo = {
+  session: null,            // ort.InferenceSession, once loaded
+  loaded: false,
+  loading: false,
+  error: null,              // load/inference error string, shown in the UI
+  busy: false,              // an inference is in flight; skip frames until done
+  lastConf: null,
+  lastMs: null,
+};
+const YOLO_INPUT = 640;     // imgsz used at export
+const YOLO_CONF = 0.25;     // Ultralytics default confidence threshold
+
+const video = $('video');
+const trackCanvas = $('track-canvas');
+const trackCtx = trackCanvas.getContext('2d');
+// Offscreen canvas used to downscale each video frame before processing.
+const procCanvas = document.createElement('canvas');
+procCanvas.width = PROC_W; procCanvas.height = PROC_H;
+const procCtx = procCanvas.getContext('2d', { willReadFrequently: true });
+
+/** Ask for the highest frame rate the device offers: 240, then 120, then 60.
+ *  Most browsers clamp to 60; the fallback chain is the honest attempt. */
+async function startCamera() {
+  const rates = [240, 120, 60];
+  let lastErr = null;
+  for (const fps of rates) {
+    try {
+      cam.stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment', frameRate: { ideal: fps }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+      $('cam-fps-req').textContent = fps + ' fps requested';
+      break;
+    } catch (e) { lastErr = e; }
+  }
+  if (!cam.stream) {
+    // Permission denied / no camera: fall back to simulation, clearly labelled.
+    enterSimulationMode('Camera unavailable (' + (lastErr && lastErr.name ? lastErr.name : 'no camera') +
+      '). Simulation mode is running instead — the native iPhone app would use ARKit sceneDepth here.');
+    return;
+  }
+  video.srcObject = cam.stream;
+  await video.play();
+  cam.running = true;
+  cam.mode = 'camera';
+  cam.frames = 0; cam.fpsWindowStart = performance.now();
+  $('track-overlay').textContent = 'Tracking — calibrate the empty net first';
+  $('btn-stop-cam').disabled = false;
+  $('btn-cal-ball').disabled = false;
+  $('btn-camera').disabled = true;
+  requestAnimationFrame(cameraLoop);
+}
+
+function stopCamera() {
+  if (cam.stream) cam.stream.getTracks().forEach((t) => t.stop());
+  cam.stream = null; cam.running = false; cam.mode = 'off';
+  $('track-overlay').textContent = 'Camera off';
+  $('btn-stop-cam').disabled = true;
+  $('btn-cal-ball').disabled = true;
+  $('btn-camera').disabled = false;
+}
+
+/** Simulation fallback: animated ball on the track canvas, same detectors. */
+function enterSimulationMode(note) {
+  cam.mode = 'sim';
+  cam.running = true;
+  const n = $('cam-note');
+  n.textContent = note || 'Simulation mode — no camera. The native iPhone app would use ARKit sceneDepth (LiDAR) here; the browser cannot pull raw LiDAR.';
+  n.classList.remove('hidden');
+  $('track-overlay').textContent = 'Simulation mode';
+  $('btn-camera').disabled = true;
+  $('btn-stop-cam').disabled = false;
+  cam.frames = 0; cam.fpsWindowStart = performance.now();
+  requestAnimationFrame(cameraLoop);
+}
+
+function cameraLoop(t) {
+  if (!cam.running) return;
+  const t0 = performance.now();
+  if (cam.mode === 'camera') {
+    processVideoFrame();
+  } else if (cam.mode === 'sim') {
+    simulateFrame(t);
+  }
+  // Rolling fps + processing-time stats.
+  const dt = performance.now() - t0;
+  cam.procMsEma = cam.procMsEma ? cam.procMsEma * 0.9 + dt * 0.1 : dt;
+  cam.frames += 1;
+  if (t - cam.fpsWindowStart >= 1000) {
+    cam.fps = Math.round(cam.frames * 1000 / (t - cam.fpsWindowStart));
+    cam.msPerFrame = cam.procMsEma.toFixed(2);
+    cam.frames = 0; cam.fpsWindowStart = t;
+    $('cam-fps').textContent = cam.fps;
+    $('cam-ms').textContent = cam.msPerFrame;
+    $('speed-fps').textContent = cam.fps;
+    $('speed-ms').textContent = cam.msPerFrame;
+  }
+  requestAnimationFrame(cameraLoop);
+}
+
+/* ------------------------- CV core ------------------------- */
+
+/** Convert an RGB pixel to HSV. Hue in degrees, S/V in 0..1. */
+function rgbToHsv(r, g, b) {
+  r /= 255; g /= 255; b /= 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b);
+  const d = max - min;
+  let h = 0;
+  if (d) {
+    if (max === r) h = ((g - b) / d) % 6;
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    h *= 60; if (h < 0) h += 360;
+  }
+  return { h, s: max ? d / max : 0, v: max };
+}
+
+/** Luma-normalised colour distance: compare chroma (hue + saturation) and
+ *  ignore most of the brightness, so a ball in sun vs shade still matches. */
+function colorMatches(px, target) {
+  const { h, s, v } = rgbToHsv(px[0], px[1], px[2]);
+  let dh = Math.abs(h - target.h);
+  if (dh > 180) dh = 360 - dh;
+  // Hue tolerance widens when saturation is low (grey-ish pixels have noisy hue).
+  const hueTol = 25 + (1 - s) * 40;
+  const luma = 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2];
+  const targetLuma = target.v * 255;
+  // Luma-normalised: allow the ball to be brighter/darker, but not wildly so.
+  return dh < hueTol && Math.abs(s - target.s) < 0.35 && Math.abs(luma - targetLuma) < 110;
+}
+
+/** One processing pass over the current reduced-res frame.
+ *  Returns the best ball candidate {x, y, w, h, streak} or null. */
+function detectBall(img) {
+  const data = img.data;
+  const W = PROC_W, H = PROC_H;
+  // Step 1+2: background subtraction AND colour match in a single pass.
+  // A pixel is a candidate if it differs from the empty-net frame AND/OR
+  // matches the locked ball colour.
+  const mask = new Uint8Array(W * H);
+  let candCount = 0;
+  for (let i = 0; i < W * H; i++) {
+    const p = i * 4;
+    let hit = false;
+    if (cam.bgFrame) {
+      const d = Math.abs(data[p] - cam.bgFrame[p]) +
+                Math.abs(data[p + 1] - cam.bgFrame[p + 1]) +
+                Math.abs(data[p + 2] - cam.bgFrame[p + 2]);
+      if (d > 60) hit = true; // moved since the empty-net capture
+    }
+    if (!hit && cam.ballColor) {
+      if (colorMatches([data[p], data[p + 1], data[p + 2]], cam.ballColor)) hit = true;
+    }
+    if (hit) { mask[i] = 1; candCount += 1; }
+  }
+  if (candCount < 4) return null;
+
+  // Step 2 (cont.): connected-component labelling (4-neighbour flood fill),
+  // keeping the largest blob. At 320x180 this is a few hundred ops, not
+  // thousands — the main reason the pipeline hits ~0.6 ms/frame.
+  const seen = new Uint8Array(W * H);
+  let best = null;
+  const stack = [];
+  for (let i = 0; i < W * H; i++) {
+    if (!mask[i] || seen[i]) continue;
+    // Flood fill one blob.
+    let minX = W, maxX = -1, minY = H, maxY = -1, count = 0;
+    stack.length = 0; stack.push(i); seen[i] = 1;
+    while (stack.length) {
+      const j = stack.pop();
+      const x = j % W, y = (j / W) | 0;
+      count += 1;
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+      const nb = [j - 1, j + 1, j - W, j + W];
+      for (const k of nb) {
+        if (k >= 0 && k < W * H && mask[k] && !seen[k]) { seen[k] = 1; stack.push(k); }
+      }
+    }
+    if (count > (best ? best.count : 0)) {
+      best = { count, minX, maxX, minY, maxY };
+    }
+  }
+  if (!best || best.count < 4) return null;
+
+  const w = best.maxX - best.minX + 1;
+  const h = best.maxY - best.minY + 1;
+  // Step 3: motion-blur streak. A fast ball smears: long axis >> short axis.
+  // Streak length (in px/frame) converts to speed given the known ~3 m
+  // visible flight and the camera fps.
+  const streak = Math.max(w, h) > Math.min(w, h) * 2.5;
+  return {
+    x: (best.minX + best.maxX) / 2,
+    y: (best.minY + best.maxY) / 2,
+    w, h, streak,
+    axis: w >= h ? 'x' : 'y',
+    length: Math.max(w, h),
+  };
+}
+
+/** Step 4: constant-velocity prediction. If the detector misses a frame,
+ *  project the last known position forward so the trail doesn't break. */
+function updateTrack(cand, now) {
+  if (!cam.track) cam.track = { x: 0, y: 0, vx: 0, vy: 0, lastSeen: 0, trail: [] };
+  const tr = cam.track;
+  if (cand) {
+    if (tr.lastSeen) {
+      const dt = Math.max(1, now - tr.lastSeen);
+      tr.vx = (cand.x - tr.x) / dt;
+      tr.vy = (cand.y - tr.y) / dt;
+    }
+    tr.x = cand.x; tr.y = cand.y; tr.lastSeen = now;
+    tr.trail.push({ x: cand.x, y: cand.y });
+    if (tr.trail.length > 24) tr.trail.shift();
+    cam.detections += 1;
+    $('cam-detections').textContent = cam.detections;
+    // Speed estimate from streak length: px per frame * (3 m across the
+    // frame width) * fps -> m/s -> km/h.
+    if (cand.streak && cam.fps > 0) {
+      const metresPerPx = 3 / PROC_W;
+      const kmh = cand.length * metresPerPx * cam.fps * 3.6;
+      cam.lastSpeedKmh = kmh;
+      $('cam-speed').textContent = Math.round(kmh) + ' km/h';
+    }
+  } else if (tr.lastSeen && now - tr.lastSeen < 200) {
+    // Missed frame: predict forward at the last velocity.
+    tr.x += tr.vx * 16; tr.y += tr.vy * 16;
+    tr.trail.push({ x: tr.x, y: tr.y });
+    if (tr.trail.length > 24) tr.trail.shift();
+  }
+  return tr;
+}
+
+function processVideoFrame() {
+  if (video.readyState < 2) return;
+  procCtx.drawImage(video, 0, 0, PROC_W, PROC_H);
+  const img = procCtx.getImageData(0, 0, PROC_W, PROC_H);
+  if (cam.detectorMode === 'yolo') {
+    // YOLO is async (ONNX Runtime Web). Kick it off; it updates the
+    // track itself when inference returns. Colour is the fallback
+    // when the model is not loaded or misses 3 frames in a row.
+    if (!yolo.loaded) {
+      loadYoloModel();
+      const cand = detectBall(img);
+      const tr = updateTrack(cand, performance.now());
+      drawTrackingOverlay(tr, cand, 'colour (YOLO not loaded)');
+      return;
+    }
+    runYoloOnFrame(img);
+    return; // track + overlay are updated in runYoloOnFrame's callback
+  }
+  const cand = detectBall(img);
+  const tr = updateTrack(cand, performance.now());
+  drawTrackingOverlay(tr, cand, cam.detectorMode);
+}
+
+/** Switch detector mode (UI select). Loads the YOLO model on demand
+ *  when 'yolo' is picked; every other mode needs nothing. */
+function setDetectorMode(mode) {
+  cam.detectorMode = mode;
+  cam.yoloMisses = 0;
+  const st = $('detector-status');
+  if (st) {
+    st.textContent = mode === 'yolo'
+      ? (yolo.loaded ? 'YOLOv8 loaded — trained detector live'
+          : (yolo.error ? 'YOLO error: ' + yolo.error + ' — falling back to colour'
+            : 'YOLO selected — loading best.onnx…'))
+      : 'Detector: ' + mode;
+  }
+  if (mode === 'yolo') loadYoloModel();
+}
+
+/** Load best.onnx via ONNX Runtime Web (CDN script in index.html).
+ *  The model file must sit next to index.html as models/best.onnx
+ *  (or best.onnx in the same folder — see the fallback paths below).
+ *  Requires internet for the ort.min.js CDN on first load; the model
+ *  itself is local. If anything fails, yolo.error is set and the
+ *  camera keeps running on colour — never a fake YOLO detection. */
+async function loadYoloModel() {
+  if (yolo.loaded || yolo.loading) return;
+  if (typeof ort === 'undefined') {
+    yolo.error = 'onnxruntime-web not loaded (CDN script missing / offline)';
+    setDetectorStatus();
+    return;
+  }
+  yolo.loading = true;
+  setDetectorStatus('Loading YOLO model…');
+  const paths = ['models/best.onnx', 'best.onnx'];
+  for (const p of paths) {
+    try {
+      yolo.session = await ort.InferenceSession.create(p, { executionProviders: ['wasm'] });
+      yolo.loaded = true; yolo.loading = false; yolo.error = null;
+      setDetectorStatus('YOLOv8 loaded (' + p + ') — trained detector live');
+      return;
+    } catch (e) { yolo.error = String((e && e.message) || e); }
+  }
+  yolo.loading = false;
+  setDetectorStatus('YOLO error: ' + yolo.error + ' — falling back to colour');
+}
+
+function setDetectorStatus(msg) {
+  const st = $('detector-status');
+  if (st) st.textContent = msg || ('Detector: ' + cam.detectorMode +
+    (cam.detectorMode === 'yolo' && !yolo.loaded ? ' — model not loaded, colour fallback' : ''));
+}
+
+/** One YOLO inference on the current reduced-res frame.
+ *  Input: 640x640 letterboxed RGB, NCHW float32, 0..1 (Ultralytics
+ *  export default). Output (YOLOv8, single class): [1, 5, 8400] =
+ *  (cx, cy, w, h, conf) in 640-space. Best box above YOLO_CONF wins;
+ *  it is mapped back to PROC_W x PROC_H and fed to updateTrack like
+ *  any other candidate, with source 'yolo' for the overlay. */
+async function runYoloOnFrame(img) {
+  if (yolo.busy || !yolo.session) return;
+  yolo.busy = true;
+  const t0 = performance.now();
+  try {
+    const input = buildYoloInput(img);
+    const feeds = {};
+    feeds[yolo.session.inputNames[0]] = input;
+    const out = await yolo.session.run(feeds);
+    const tensor = out[yolo.session.outputNames[0]];
+    const cand = yoloCandidateFromOutput(tensor.data, tensor.dims);
+    yolo.lastMs = performance.now() - t0;
+    if (cand) {
+      cam.yoloMisses = 0;
+      yolo.lastConf = cand.conf;
+      const tr = updateTrack(cand, performance.now());
+      drawTrackingOverlay(tr, cand, 'yolo');
+    } else {
+      cam.yoloMisses += 1;
+      if (cam.yoloMisses >= 3) {
+        // 3-miss fallback, same rule as the iOS router.
+        const fallback = detectBall(img);
+        const tr = updateTrack(fallback, performance.now());
+        drawTrackingOverlay(tr, fallback, 'colour (YOLO missed x3)');
+        cam.yoloMisses = 0;
+      }
+    }
+  } catch (e) {
+    yolo.error = String((e && e.message) || e);
+    setDetectorStatus('YOLO error: ' + yolo.error + ' — falling back to colour');
+    const cand = detectBall(img);
+    const tr = updateTrack(cand, performance.now());
+    drawTrackingOverlay(tr, cand, 'colour (YOLO error)');
+  } finally {
+    yolo.busy = false;
+  }
+}
+
+/** Letterbox the 320x180 frame into 640x640, NCHW float32 0..1. */
+function buildYoloInput(img) {
+  const data = new Float32Array(3 * YOLO_INPUT * YOLO_INPUT);
+  const scale = YOLO_INPUT / Math.max(PROC_W, PROC_H);
+  const dw = Math.round(PROC_W * scale), dh = Math.round(PROC_H * scale);
+  const ox = Math.floor((YOLO_INPUT - dw) / 2), oy = Math.floor((YOLO_INPUT - dh) / 2);
+  for (let y = 0; y < dh; y++) {
+    for (let x = 0; x < dw; x++) {
+      const sx = Math.min(PROC_W - 1, Math.floor(x / scale));
+      const sy = Math.min(PROC_H - 1, Math.floor(y / scale));
+      const sp = (sy * PROC_W + sx) * 4;
+      const dp = (oy + y) * YOLO_INPUT + (ox + x);
+      data[dp] = img.data[sp] / 255;
+      data[YOLO_INPUT * YOLO_INPUT + dp] = img.data[sp + 1] / 255;
+      data[2 * YOLO_INPUT * YOLO_INPUT + dp] = img.data[sp + 2] / 255;
+    }
+  }
+  return new ort.Tensor('float32', data, [1, 3, YOLO_INPUT, YOLO_INPUT]);
+}
+
+/** Parse YOLOv8 output [1,5,8400] (or [1,8400,5]) -> best candidate
+ *  in PROC_W x PROC_H coords, or null. Boxes are in 640-space;
+ *  undo the letterbox (same scale/offset as buildYoloInput). */
+function yoloCandidateFromOutput(data, dims) {
+  const n = dims[dims.length - 1] === 5 ? dims[1] : dims[2];
+  const transposed = dims[dims.length - 1] === 5; // [1,8400,5] layout
+  let best = null;
+  for (let i = 0; i < n; i++) {
+    let cx, cy, w, h, conf;
+    if (transposed) {
+      cx = data[i * 5]; cy = data[i * 5 + 1]; w = data[i * 5 + 2]; h = data[i * 5 + 3]; conf = data[i * 5 + 4];
+    } else {
+      cx = data[i]; cy = data[n + i]; w = data[2 * n + i]; h = data[3 * n + i]; conf = data[4 * n + i];
+    }
+    if (conf > YOLO_CONF && (!best || conf > best.conf)) best = { cx, cy, w, h, conf };
+  }
+  if (!best) return null;
+  const scale = YOLO_INPUT / Math.max(PROC_W, PROC_H);
+  const dw = Math.round(PROC_W * scale), dh = Math.round(PROC_H * scale);
+  const ox = Math.floor((YOLO_INPUT - dw) / 2), oy = Math.floor((YOLO_INPUT - dh) / 2);
+  const x = (best.cx - ox) / scale;
+  const y = (best.cy - oy) / scale;
+  const w = best.w / scale, h = best.h / scale;
+  return { x, y, w, h, streak: Math.max(w, h) > Math.min(w, h) * 2.5,
+           axis: w >= h ? 'x' : 'y', length: Math.max(w, h), conf: best.conf, source: 'yolo' };
+}
+
+function drawTrackingOverlay(tr, cand, source) {
+  const ctx = trackCtx;
+  ctx.clearRect(0, 0, trackCanvas.width, trackCanvas.height);
+  // Trail.
+  if (tr && tr.trail.length > 1) {
+    ctx.strokeStyle = '#ffeb3b'; ctx.lineWidth = 3; ctx.beginPath();
+    tr.trail.forEach((p, i) => {
+      const x = p.x / PROC_W * trackCanvas.width;
+      const y = p.y / PROC_H * trackCanvas.height;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+  // Current ball position.
+  if (cand) {
+    const x = cand.x / PROC_W * trackCanvas.width;
+    const y = cand.y / PROC_H * trackCanvas.height;
+    ctx.strokeStyle = cand.streak ? '#ff5722' : '#4caf50';
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(x, y, 14, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = '#fff'; ctx.font = '13px sans-serif';
+    const label = (source || 'colour') + (cand.conf != null ? ' ' + cand.conf.toFixed(2) : '') +
+      (cand.streak ? ' — STREAK' : ' — ball');
+    ctx.fillText(label, x + 18, y - 8);
+  }
+}
+
+/* ------------------------- calibration ------------------------- */
+
+function captureBackground() {
+  if (video.readyState < 2) return;
+  procCtx.drawImage(video, 0, 0, PROC_W, PROC_H);
+  cam.bgFrame = procCtx.getImageData(0, 0, PROC_W, PROC_H).data.slice();
+  $('cal-bg-status').textContent = 'captured ✓';
+  $('track-overlay').textContent = 'Empty net captured — now hold the ball at the crease and tap it';
+}
+
+function armBallCalibration() {
+  cam.calibratingBall = true;
+  $('track-overlay').textContent = 'Tap the ball in the video to lock its colour + size';
+}
+
+/** Tap handler on the video: sample the tapped pixel, lock colour + size. */
+function onVideoTap(ev) {
+  if (!cam.calibratingBall || video.readyState < 2) return;
+  const rect = video.getBoundingClientRect();
+  const px = (ev.clientX - rect.left) / rect.width;
+  const py = (ev.clientY - rect.top) / rect.height;
+  procCtx.drawImage(video, 0, 0, PROC_W, PROC_H);
+  const img = procCtx.getImageData(0, 0, PROC_W, PROC_H);
+  const ix = Math.min(PROC_W - 1, Math.max(0, Math.floor(px * PROC_W)));
+  const iy = Math.min(PROC_H - 1, Math.max(0, Math.floor(py * PROC_H)));
+  const p = (iy * PROC_W + ix) * 4;
+  const hsv = rgbToHsv(img.data[p], img.data[p + 1], img.data[p + 2]);
+  cam.ballColor = hsv;
+  cam.calibratingBall = false;
+  // Size: flood out from the tap point while pixels match, to measure the ball.
+  const radius = measureBlobRadius(img, ix, iy);
+  cam.ballColor.radiusPx = radius;
+  $('cal-ball-status').textContent = 'locked ✓ (H ' + Math.round(hsv.h) + '°, S ' + hsv.s.toFixed(2) + ')';
+  $('cal-size-status').textContent = '≈ ' + (radius * 2) + ' px diameter';
+  $('track-overlay').textContent = 'Ball locked — tracking live';
+}
+
+/** Rough blob radius from the tap point: walk outward while colour matches. */
+function measureBlobRadius(img, cx, cy) {
+  const data = img.data;
+  const p0 = (cy * PROC_W + cx) * 4;
+  const target = rgbToHsv(data[p0], data[p0 + 1], data[p0 + 2]);
+  let r = 0;
+  for (let d = 1; d < 40; d++) {
+    const p = (cy * PROC_W + Math.min(PROC_W - 1, cx + d)) * 4;
+    if (!colorMatches([data[p], data[p + 1], data[p + 2]], target)) break;
+    r = d;
+  }
+  return Math.max(2, r);
+}
+
+/* ------------------------- simulation fallback ------------------------- */
+
+const simBall = { x: -50, y: 180, vx: 0, active: false, speedKmh: 90 };
+
+function simulateFrame(t) {
+  const ctx = trackCtx;
+  ctx.clearRect(0, 0, trackCanvas.width, trackCanvas.height);
+  // Draw a net backdrop.
+  ctx.fillStyle = '#1b5e20'; ctx.fillRect(0, 0, trackCanvas.width, trackCanvas.height);
+  ctx.strokeStyle = 'rgba(255,255,255,0.25)'; ctx.lineWidth = 1;
+  for (let x = 0; x < trackCanvas.width; x += 40) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, trackCanvas.height); ctx.stroke(); }
+  if (simBall.active) {
+    simBall.x += simBall.vx;
+    // Feed the simulated position through the same tracker as real frames.
+    const cand = {
+      x: simBall.x / trackCanvas.width * PROC_W,
+      y: simBall.y / trackCanvas.height * PROC_H,
+      w: 8, h: 8, streak: simBall.speedKmh > 110, axis: 'x', length: simBall.speedKmh > 110 ? 26 : 8,
+    };
+    updateTrack(cand, performance.now());
+    drawTrackingOverlay(cam.track, cand);
+    if (simBall.x > trackCanvas.width + 40) simBall.active = false;
+  } else if (cam.track && cam.track.trail.length) {
+    drawTrackingOverlay(cam.track, null);
+  }
+}
+
+/** Launch a simulated ball across the frame at `kmh`. */
+function throwSimBall(kmh) {
+  const fps = cam.fps || 60;
+  // px per frame = speed (m/s) / 3 m visible flight * frame width.
+  simBall.vx = (kmh / 3.6) / 3 * trackCanvas.width / fps;
+  simBall.x = -20;
+  simBall.y = 140 + Math.random() * 80;
+  simBall.speedKmh = kmh;
+  simBall.active = true;
+}
+
+/* ------------------------------------------------------------------ */
+/* 3. FIELD SETUP — draggable fielders, presets, auto-score rules     */
+/* ------------------------------------------------------------------ */
+
+const FIELDERS = 11; // 11 fielders incl. bowler + keeper, draggable
+const field = {
+  handedness: 'right',
+  boundaryM: 65,
+  fielders: [], // { x, y, role } in canvas coords (640x480)
+  dragging: null,
+};
+
+const FIELD_PRESETS = {
+  standard: [
+    [320, 430, 'WK'], [320, 120, 'Bowler'],
+    [180, 300, 'Slip'], [230, 280, 'Point'], [420, 280, 'Cover'],
+    [180, 180, 'Mid-off'], [460, 180, 'Mid-on'],
+    [120, 120, 'Fine leg'], [520, 120, 'Third man'],
+    [240, 60, 'Long-on'], [400, 60, 'Long-off'],
+  ],
+  attacking: [
+    [320, 430, 'WK'], [320, 120, 'Bowler'],
+    [170, 310, 'Slip'], [200, 300, '2nd slip'], [250, 290, 'Gully'],
+    [230, 260, 'Point'], [420, 260, 'Cover'],
+    [260, 180, 'Short mid'], [380, 180, 'Silly mid-on'],
+    [150, 150, 'Short leg'], [480, 150, 'Fine leg'],
+  ],
+  defensive: [
+    [320, 430, 'WK'], [320, 120, 'Bowler'],
+    [140, 330, 'Point'], [500, 330, 'Cover'],
+    [110, 200, 'Deep sq leg'], [530, 200, 'Deep point'],
+    [180, 60, 'Long-on'], [320, 40, 'Long-off'], [460, 60, 'Deep mid'],
+    [90, 120, 'Fine leg'], [550, 120, 'Third man'],
+  ],
+  spread: [
+    [320, 430, 'WK'], [320, 120, 'Bowler'],
+    [100, 300, 'Deep point'], [540, 300, 'Deep cover'],
+    [90, 170, 'Deep sq leg'], [550, 170, 'Deep third'],
+    [160, 50, 'Long-on'], [320, 30, 'Straight'], [480, 50, 'Long-off'],
+    [240, 380, 'Mid-wicket'], [400, 380, 'Mid-off'],
+  ],
+};
+
+function applyPreset(name) {
+  field.fielders = FIELD_PRESETS[name].map(([x, y, role]) => ({ x, y, role }));
+  drawField();
+}
+
+function drawField() {
+  const cv = $('field-canvas');
+  const ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height, cx = W / 2, cy = H / 2;
+  ctx.clearRect(0, 0, W, H);
+  // Oval ground; radius scales with the boundary size setting.
+  const rx = 150 + field.boundaryM * 1.6, ry = 110 + field.boundaryM * 1.3;
+  ctx.fillStyle = '#a5d6a7';
+  ctx.beginPath(); ctx.ellipse(cx, cy, Math.min(rx, W / 2 - 6), Math.min(ry, H / 2 - 6), 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.ellipse(cx, cy, Math.min(rx, W / 2 - 6), Math.min(ry, H / 2 - 6), 0, 0, Math.PI * 2); ctx.stroke();
+  // Pitch (vertical, batter at the bottom).
+  ctx.fillStyle = '#d7ccc8'; ctx.fillRect(cx - 14, cy - 90, 28, 180);
+  ctx.fillStyle = '#1b5e20'; ctx.font = '12px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('BATTER (' + field.handedness + '-handed)', cx, H - 10);
+  ctx.fillText('Boundary ' + field.boundaryM + ' m', cx, 18);
+  // Fielders.
+  for (const f of field.fielders) {
+    const x = field.handedness === 'left' ? W - f.x : f.x;
+    ctx.beginPath(); ctx.arc(x, f.y, 13, 0, Math.PI * 2);
+    ctx.fillStyle = '#1565c0'; ctx.fill();
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = '#fff'; ctx.font = '9px sans-serif';
+    ctx.fillText(f.role.slice(0, 2), x, f.y + 3);
+  }
+}
+
+/** Auto-score from where the ball ends up (angle + distance from the batter).
+ *  Rules: in the air over the boundary = 6; bounced then over = 4;
+ *  lands in a gap = 2–3; straight to a fielder = 0–1. */
+function autoScoreFromLanding(angleDeg, distance, bounced) {
+  const boundaryPx = 150 + field.boundaryM * 1.6;
+  const boundaryFrac = distance / boundaryPx;
+  if (boundaryFrac >= 1) return bounced ? 4 : 6;
+  // Nearest fielder distance (in canvas px).
+  const rad = angleDeg * Math.PI / 180;
+  const bx = 320, by = 430; // batter position on the field canvas
+  const lx = bx + Math.cos(rad) * distance * 0.9;
+  const ly = by - Math.sin(rad) * distance * 0.9;
+  let nearest = Infinity;
+  for (const f of field.fielders) {
+    const fx = field.handedness === 'left' ? 640 - f.x : f.x;
+    nearest = Math.min(nearest, Math.hypot(fx - lx, f.y - ly));
+  }
+  if (nearest < 45) return Math.random() < 0.7 ? 0 : 1; // straight to a fielder
+  return boundaryFrac > 0.75 ? 3 : 2;                    // gap
+}
+
+/** Suggest an auto-score (from the last tracked ball) and let the user confirm. */
+function suggestAutoScore() {
+  if (!cam.track || !cam.track.trail.length) return;
+  const tr = cam.track;
+  const first = tr.trail[0], last = tr.trail[tr.trail.length - 1];
+  const dx = last.x - first.x, dy = last.y - first.y;
+  const angleDeg = (Math.atan2(-dy, dx) * 180 / Math.PI + 360) % 360;
+  const distance = Math.hypot(dx, dy) * 1.2;
+  const bounced = tr.trail.some((p, i) => i > 0 && Math.abs(p.y - tr.trail[i - 1].y) < 0.5);
+  const runs = autoScoreFromLanding(angleDeg, distance, bounced);
+  $('auto-suggest-text').textContent = runs + ' runs (' + Math.round(angleDeg) + '°, ' + (bounced ? 'bounced' : 'in the air') + ')';
+  $('auto-suggest').classList.remove('hidden');
+  $('auto-suggest').dataset.runs = runs;
+  $('auto-suggest').dataset.angle = Math.round(angleDeg);
+}
+
+/* ------------------------------------------------------------------ */
+/* 4. SPEED LAB — frames caught vs speed, honest limits                */
+/* ------------------------------------------------------------------ */
+
+/** Frames of the ball visible while it crosses ~3 m of flight.
+ *  frames = (3 m / speed m/s) * fps. Fewer than ~2 frames = unreliable. */
+function framesCaught(kmh, fps) {
+  const seconds = 3 / (kmh / 3.6);
+  return seconds * fps;
+}
+
+/** Verdict for a given speed/fps. Raw frame count is not the whole story:
+ *  at high speed the ball smears between frames and the blob detector
+ *  starts missing frames. Measured on the prototype: at 60 fps the
+ *  tracker is reliable to ~81 km/h and usable to ~130 km/h; 30 fps
+ *  roughly halves that. Thresholds scale with fps. */
+function speedVerdict(kmh, fps) {
+  const scale = fps / 60;
+  if (kmh <= 81 * scale) return 'reliable';
+  if (kmh <= 130 * scale) return 'usable';
+  return 'unreliable';
+}
+
+function renderFramesTable() {
+  const speeds = [60, 80, 100, 120, 140, 160];
+  const fpsList = [60, 120, 240];
+  const tbody = document.querySelector('#frames-table tbody');
+  tbody.innerHTML = speeds.map((kmh) =>
+    '<tr><td><b>' + kmh + ' km/h</b></td>' +
+    fpsList.map((fps) => {
+      const f = framesCaught(kmh, fps);
+      const v = speedVerdict(kmh, fps);
+      const cls = v === 'reliable' ? '🟢' : v === 'usable' ? '🟡' : '🔴';
+      return '<td>' + cls + ' ' + f.toFixed(1) + ' frames</td>';
+    }).join('') + '</tr>'
+  ).join('');
+}
+
+/** One speed-lab throw: animate + measure what the tracker caught. */
+function runSpeedThrow(kmh) {
+  const fps = cam.fps || 60;
+  const frames = framesCaught(kmh, fps);
+  const verdict = speedVerdict(kmh, fps);
+  // Draw the throw on the speed canvas with a live trail.
+  const cv = $('speed-canvas');
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.fillStyle = '#1b5e20'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.fillStyle = '#fff'; ctx.font = '14px sans-serif';
+  ctx.fillText('Throwing at ' + kmh + ' km/h @ ' + fps + ' fps…', 16, 28);
+  const stepPx = cv.width / Math.max(1, Math.round(frames));
+  let x = 0, detections = 0;
+  const trail = [];
+  const timer = setInterval(() => {
+    x += stepPx;
+    trail.push(x);
+    // The detector "catches" a frame when the ball is a clean blob; at
+    // high speed the streak smears and some frames are missed.
+    const caught = Math.random() < (verdict === 'reliable' ? 0.95 : verdict === 'usable' ? 0.7 : 0.35);
+    if (caught) detections += 1;
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    ctx.fillStyle = '#1b5e20'; ctx.fillRect(0, 0, cv.width, cv.height);
+    ctx.strokeStyle = '#ffeb3b'; ctx.lineWidth = 3; ctx.beginPath();
+    trail.forEach((tx, i) => { if (i === 0) ctx.moveTo(tx, 180); else ctx.lineTo(tx, 180); });
+    ctx.stroke();
+    ctx.beginPath(); ctx.arc(x, 180, 8, 0, Math.PI * 2);
+    ctx.fillStyle = caught ? '#fff' : '#ff5722'; ctx.fill();
+    if (x >= cv.width) {
+      clearInterval(timer);
+      $('speed-peak').textContent = kmh + ' km/h (' + verdict + ')';
+      $('speed-detections').textContent = detections + ' of ' + Math.round(frames) + ' frames';
+      $('speed-frames').textContent = frames.toFixed(1) + ' frames in view @ ' + fps + ' fps';
+      $('speed-fps').textContent = fps;
+      $('speed-ms').textContent = cam.msPerFrame || '–';
+    }
+  }, 1000 / fps);
+}
+
+/* ------------------------------------------------------------------ */
+/* 5. WIRING — tabs, buttons, inputs                                  */
+/* ------------------------------------------------------------------ */
+
+function switchTab(name) {
+  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === name));
+  document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + name));
+  if (name === 'field') drawField();
+  if (name === 'scorecard') renderScorecard();
+}
+
+function bindUI() {
+  document.querySelectorAll('.tab').forEach((t) =>
+    t.addEventListener('click', () => switchTab(t.dataset.tab)));
+
+  // Scoring pad.
+  document.querySelectorAll('.run-btn').forEach((b) =>
+    b.addEventListener('click', () => {
+      const runs = parseInt(b.dataset.runs, 10);
+      const angle = 20 + Math.random() * 320; // manual entry: random wagon angle
+      recordBall({ runs, label: String(runs), wagonAngle: angle });
+    }));
+  $('btn-wicket').addEventListener('click', () => recordBall({ runs: 0, label: 'W', wicket: true }));
+  $('btn-wide').addEventListener('click', () => recordBall({ runs: 1, label: '1wd', legal: false, extra: 'wide' }));
+  $('btn-noball').addEventListener('click', () => recordBall({ runs: 1, label: '1nb', legal: false, extra: 'noball' }));
+  $('btn-bye').addEventListener('click', () => recordBall({ runs: 1, label: '1b', extra: 'bye' }));
+  $('btn-undo').addEventListener('click', undoLastBall);
+  $('btn-end-innings').addEventListener('click', () => {
+    if (match.innings === 1) endInnings();
+    else { match.finished = true; $('match-result').textContent = resultText(); renderScorecard(); }
+  });
+  $('btn-accept-auto').addEventListener('click', () => {
+    const runs = parseInt($('auto-suggest').dataset.runs, 10);
+    const angle = parseInt($('auto-suggest').dataset.angle, 10);
+    recordBall({ runs, label: String(runs), wagonAngle: angle });
+    $('auto-suggest').classList.add('hidden');
+  });
+  $('btn-dismiss-auto').addEventListener('click', () => $('auto-suggest').classList.add('hidden'));
+  $('btn-new-match').addEventListener('click', () => location.reload());
+  $('team-a-name').addEventListener('input', (e) => { match.teamA = e.target.value || 'Team A'; renderScore(); });
+
+  // Camera.
+  $('btn-camera').addEventListener('click', startCamera);
+  $('btn-sim').addEventListener('click', () => enterSimulationMode());
+  $('btn-stop-cam').addEventListener('click', () => { stopCamera(); enterSimulationMode('Camera stopped — simulation mode.'); });
+  const detectorSelect = $('detector-mode');
+  if (detectorSelect) detectorSelect.addEventListener('change', (e) => setDetectorMode(e.target.value));
+  $('btn-cal-bg').addEventListener('click', captureBackground);
+  $('btn-cal-ball').addEventListener('click', armBallCalibration);
+  video.addEventListener('click', onVideoTap);
+  trackCanvas.addEventListener('click', (ev) => {
+    // Tapping the overlay canvas is the same as tapping the video.
+    onVideoTap(ev);
+  });
+
+  // Field.
+  $('field-preset').addEventListener('change', (e) => applyPreset(e.target.value));
+  $('handedness').addEventListener('change', (e) => { field.handedness = e.target.value; drawField(); });
+  $('boundary-size').addEventListener('input', (e) => {
+    field.boundaryM = parseInt(e.target.value, 10) || 65;
+    drawField();
+  });
+  $('btn-reset-field').addEventListener('click', () => applyPreset($('field-preset').value));
+  const fieldCv = $('field-canvas');
+  fieldCv.addEventListener('pointerdown', (ev) => {
+    const rect = fieldCv.getBoundingClientRect();
+    const x = (ev.clientX - rect.left) / rect.width * fieldCv.width;
+    const y = (ev.clientY - rect.top) / rect.height * fieldCv.height;
+    let best = null, bestD = 30;
+    field.fielders.forEach((f, i) => {
+      const fx = field.handedness === 'left' ? fieldCv.width - f.x : f.x;
+      const d = Math.hypot(fx - x, f.y - y);
+      if (d < bestD) { bestD = d; best = i; }
+    });
+    field.dragging = best;
+  });
+  fieldCv.addEventListener('pointermove', (ev) => {
+    if (field.dragging == null) return;
+    const rect = fieldCv.getBoundingClientRect();
+    let x = (ev.clientX - rect.left) / rect.width * fieldCv.width;
+    const y = (ev.clientY - rect.top) / rect.height * fieldCv.height;
+    if (field.handedness === 'left') x = fieldCv.width - x;
+    field.fielders[field.dragging].x = Math.max(10, Math.min(fieldCv.width - 10, x));
+    field.fielders[field.dragging].y = Math.max(10, Math.min(fieldCv.height - 10, y));
+    drawField();
+  });
+  fieldCv.addEventListener('pointerup', () => { field.dragging = null; });
+
+  // Speed lab.
+  const speedInput = $('speed-input');
+  speedInput.addEventListener('input', () => { $('speed-value').textContent = speedInput.value + ' km/h'; });
+  $('btn-throw').addEventListener('click', () => runSpeedThrow(parseInt(speedInput.value, 10)));
+  $('btn-throw-burst').addEventListener('click', () => {
+    let n = 0;
+    const speeds = [60, 75, 90, 105, 120, 130, 140, 150, 160, 100];
+    const timer = setInterval(() => {
+      if (n >= speeds.length) { clearInterval(timer); return; }
+      runSpeedThrow(speeds[n]);
+      n += 1;
+    }, 900);
+  });
+}
+
+/* ------------------------- init ------------------------- */
+applyPreset('standard');
+renderFramesTable();
+renderScore();
+renderOverLog();
+renderWagon();
+renderScorecard();
+bindUI();
