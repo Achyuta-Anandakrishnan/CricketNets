@@ -149,6 +149,9 @@ function checkInningsEnd() {
 }
 
 function endInnings() {
+  // Keep the finished innings' balls so undo can still step back across
+  // the innings boundary (undoLastBall restores them, see there).
+  match._prevBalls = match.balls;
   // Archive a partial over before switching innings.
   if (match.currentOverBalls.length) {
     match.overs.push({
@@ -193,7 +196,33 @@ function resultText() {
 /** Undo the last delivery. Rebuilds derived state by replaying the ball list,
  *  which is simpler and safer than trying to invert every side effect. */
 function undoLastBall() {
-  if (!match.balls.length) return;
+  if (!match.balls.length) {
+    // No balls bowled yet in this innings: the last ball may be the one
+    // that ended the previous innings (endInnings cleared match.balls).
+    // Step back across the boundary by restoring that innings, minus
+    // its last ball. Only valid before any ball of the new innings.
+    if (match.innings === 2 && match._prevBalls && match._prevBalls.length && match.legalBalls === 0) {
+      const prev = match._prevBalls;
+      const removed = prev.pop();
+      match.innings = 1; match.target = null; match.firstInningsScore = null;
+      match.runs = 0; match.wkts = 0; match.legalBalls = 0;
+      match.balls = []; match.overs = []; match.currentOverBalls = [];
+      match.batters = [
+        { name: 'Batter 1', runs: 0, balls: 0, out: false, howOut: '' },
+        { name: 'Batter 2', runs: 0, balls: 0, out: false, howOut: '' },
+      ];
+      match.strikerIdx = 0; match.nextBatterNo = 3; match.wagon = [];
+      match.nonStrikerIdx = 1;
+      match.finished = false;
+      for (const b of prev) recordBallReplay(b);
+      match._prevBalls = null; // further undos work on the restored list
+      $('last-ball').textContent = match.balls.length ? match.balls[match.balls.length - 1].label : '–';
+      $('match-result').textContent = 'Match in progress.';
+      renderScore(); renderOverLog(); renderWagon(); renderScorecard();
+      return removed;
+    }
+    return;
+  }
   const removed = match.balls.pop();
   // Rebuild this innings from scratch from the remaining balls.
   const kept = [...match.balls];
@@ -332,7 +361,7 @@ function renderScorecard() {
   ).join('');
   const extras = match.balls
     .filter((b) => b.extra)
-    .reduce((n, b) => n + (b.extra === 'wide' || b.extra === 'noball' ? b.runs : 0), 0);
+    .reduce((n, b) => n + (b.extra === 'bye' ? b.runs : 1), 0); // wide/no-ball = 1 penalty run; byes count in full
   body.innerHTML =
     '<h3>' + (match.innings === 1 ? match.teamA : match.teamB) + ' — ' +
     match.runs + '/' + match.wkts + ' (' + oversString() + ' ov)</h3>' +
@@ -508,7 +537,19 @@ function rgbToHsv(r, g, b) {
 }
 
 /** Luma-normalised colour distance: compare chroma (hue + saturation) and
- *  ignore most of the brightness, so a ball in sun vs shade still matches. */
+ *  ignore most of the brightness, so a ball in sun vs shade still matches.
+ *  Target luma is computed from the target HSV converted back to RGB —
+ *  NOT v*255 (for a saturated red ball v*255 is ~200 while its real luma
+ *  is ~81, which used to make colour matching fail on red balls). */
+function hsvToRgb(h, s, v) {
+  const c = v * s, x = c * (1 - Math.abs(((h / 60) % 2) - 1)), m = v - c;
+  let r = 0, g = 0, b = 0;
+  if (h < 60) { r = c; g = x; } else if (h < 120) { r = x; g = c; }
+  else if (h < 180) { g = c; b = x; } else if (h < 240) { g = x; b = c; }
+  else if (h < 300) { r = x; b = c; } else { r = c; b = x; }
+  return [(r + m) * 255, (g + m) * 255, (b + m) * 255];
+}
+
 function colorMatches(px, target) {
   const { h, s, v } = rgbToHsv(px[0], px[1], px[2]);
   let dh = Math.abs(h - target.h);
@@ -516,40 +557,73 @@ function colorMatches(px, target) {
   // Hue tolerance widens when saturation is low (grey-ish pixels have noisy hue).
   const hueTol = 25 + (1 - s) * 40;
   const luma = 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2];
-  const targetLuma = target.v * 255;
+  // Target luma is computed once and cached on the target object —
+  // colorMatches runs per pixel, so converting HSV->RGB every call
+  // would cost a full extra pass over the frame.
+  if (target._luma == null) {
+    const trgb = hsvToRgb(target.h, target.s, target.v);
+    target._luma = 0.299 * trgb[0] + 0.587 * trgb[1] + 0.114 * trgb[2];
+  }
+  const targetLuma = target._luma;
   // Luma-normalised: allow the ball to be brighter/darker, but not wildly so.
   return dh < hueTol && Math.abs(s - target.s) < 0.35 && Math.abs(luma - targetLuma) < 110;
 }
 
 /** One processing pass over the current reduced-res frame.
- *  Returns the best ball candidate {x, y, w, h, streak} or null. */
-function detectBall(img) {
+ *  Returns the best ball candidate {x, y, w, h, streak} or null.
+ *  `mode` defaults to cam.detectorMode:
+ *    colour  — moved pixels OR colour match (M1)
+ *    motion  — moved pixels only (bg subtraction; the white-ball mode)
+ *    heatmap — 3-frame temporal stand-in: a pixel must also appear in
+ *              at least one of the previous two frames' masks, so a
+ *              one-frame flash is suppressed (NOT trained weights)
+ *    hybrid  — union of colour + motion (same mask as colour today) */
+function detectBall(img, mode) {
+  mode = mode || cam.detectorMode || 'colour';
   const data = img.data;
   const W = PROC_W, H = PROC_H;
-  // Step 1+2: background subtraction AND colour match in a single pass.
-  // A pixel is a candidate if it differs from the empty-net frame AND/OR
-  // matches the locked ball colour.
-  const mask = new Uint8Array(W * H);
-  let candCount = 0;
+  // Step 1+2: background subtraction AND colour match in a single pass,
+  // kept as two separate masks so the detector mode can choose.
+  const bgMask = new Uint8Array(W * H);
+  const colourMask = new Uint8Array(W * H);
   for (let i = 0; i < W * H; i++) {
     const p = i * 4;
-    let hit = false;
     if (cam.bgFrame) {
       const d = Math.abs(data[p] - cam.bgFrame[p]) +
                 Math.abs(data[p + 1] - cam.bgFrame[p + 1]) +
                 Math.abs(data[p + 2] - cam.bgFrame[p + 2]);
-      if (d > 60) hit = true; // moved since the empty-net capture
+      if (d > 60) bgMask[i] = 1; // moved since the empty-net capture
     }
-    if (!hit && cam.ballColor) {
-      if (colorMatches([data[p], data[p + 1], data[p + 2]], cam.ballColor)) hit = true;
+    if (cam.ballColor && colorMatches([data[p], data[p + 1], data[p + 2]], cam.ballColor)) {
+      colourMask[i] = 1;
     }
-    if (hit) { mask[i] = 1; candCount += 1; }
   }
+  // Combine per mode. The combined (bg OR colour) mask is what the
+  // heatmap history stores, so switching modes keeps a warm history.
+  const combined = new Uint8Array(W * H);
+  for (let i = 0; i < W * H; i++) combined[i] = (bgMask[i] || colourMask[i]) ? 1 : 0;
+  const mask = new Uint8Array(W * H);
+  let candCount = 0;
+  if (mode === 'motion') {
+    for (let i = 0; i < W * H; i++) { mask[i] = bgMask[i]; candCount += bgMask[i]; }
+  } else if (mode === 'heatmap') {
+    const prev = cam.prevMasks || [];
+    for (let i = 0; i < W * H; i++) {
+      if (combined[i] && prev.some((m) => m[i])) { mask[i] = 1; candCount += 1; }
+    }
+  } else { // 'colour' and 'hybrid': moved pixels OR colour match
+    for (let i = 0; i < W * H; i++) { mask[i] = combined[i]; candCount += combined[i]; }
+  }
+  cam.prevMasks = cam.prevMasks || [];
+  cam.prevMasks.push(combined);
+  if (cam.prevMasks.length > 2) cam.prevMasks.shift();
   if (candCount < 4) return null;
 
   // Step 2 (cont.): connected-component labelling (4-neighbour flood fill),
   // keeping the largest blob. At 320x180 this is a few hundred ops, not
   // thousands — the main reason the pipeline hits ~0.6 ms/frame.
+  // Neighbours are guarded by x so a blob on the left edge cannot wrap
+  // around to the right edge of the previous row (and vice versa).
   const seen = new Uint8Array(W * H);
   let best = null;
   const stack = [];
@@ -564,10 +638,10 @@ function detectBall(img) {
       count += 1;
       if (x < minX) minX = x; if (x > maxX) maxX = x;
       if (y < minY) minY = y; if (y > maxY) maxY = y;
-      const nb = [j - 1, j + 1, j - W, j + W];
-      for (const k of nb) {
-        if (k >= 0 && k < W * H && mask[k] && !seen[k]) { seen[k] = 1; stack.push(k); }
-      }
+      if (x > 0 && mask[j - 1] && !seen[j - 1]) { seen[j - 1] = 1; stack.push(j - 1); }
+      if (x < W - 1 && mask[j + 1] && !seen[j + 1]) { seen[j + 1] = 1; stack.push(j + 1); }
+      if (y > 0 && mask[j - W] && !seen[j - W]) { seen[j - W] = 1; stack.push(j - W); }
+      if (y < H - 1 && mask[j + W] && !seen[j + W]) { seen[j + W] = 1; stack.push(j + W); }
     }
     if (count > (best ? best.count : 0)) {
       best = { count, minX, maxX, minY, maxY };
