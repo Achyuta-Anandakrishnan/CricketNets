@@ -139,6 +139,11 @@ main { padding: 16px; max-width: 960px; margin: 0 auto; }
   display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
 }
 
+/* Wagon wheel: the canvas is 360px wide internally, but on a phone the
+   card is narrower — without this the canvas overflows the card and the
+   page scrolls sideways. Scale it down, keep the 1:1 aspect. */
+.wagon canvas { width: 100%; max-width: 360px; height: auto; display: block; margin: 0 auto; }
+
 .over-log-list { display: grid; gap: 6px; }
 .over-row { display: flex; gap: 10px; font-size: 0.95rem; }
 .over-row b { min-width: 64px; }

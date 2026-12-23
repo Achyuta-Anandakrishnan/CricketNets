@@ -49,6 +49,11 @@
 		F2DD1C8CCC1B35E1BE15594F /* CapabilitiesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA2C517DE54404700D816B5C /* CapabilitiesView.swift */; };
 		FD41E782B5BF98B49B519BCD /* FieldModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90FFE047F95C9EF9796165A2 /* FieldModel.swift */; };
 		FE6459ED203DC482812D5AAD /* BallDetectorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA0DA34B1D2CDD8F45905BA5 /* BallDetectorTests.swift */; };
+		96D51DEEC9B3AADF6CFB37E0 /* DetectorToggle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41DF789A1EFD467218492A56 /* DetectorToggle.swift */; };
+		07A3F1B9C190EAE83A436CAB /* MotionMaskerIntegration.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6219908E4D6AC2642B1F6C7 /* MotionMaskerIntegration.swift */; };
+		A8610EFDBA9CC4B4050CF140 /* TrackNetLite.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23E8CA015DD0F7BD9AF9A156 /* TrackNetLite.swift */; };
+		4CC2113C67488E85AE0642B2 /* YOLOv8CoreML.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AF76314E606A140340A2C48 /* YOLOv8CoreML.swift */; };
+		17103F193B09A669184E61BA /* best.mlpackage in Sources */ = {isa = PBXBuildFile; fileRef = C2F667B1C851B3D9BB4547CC /* best.mlpackage */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -106,6 +111,11 @@
 		EE0E94E02C3729A0FC628218 /* CricketNets.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = CricketNets.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		EE325507F5BA9D8C766ED828 /* CricketNetsApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CricketNetsApp.swift; sourceTree = "<group>"; };
 		F6F4BEC5A82EB16979CE0738 /* Calibration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Calibration.swift; sourceTree = "<group>"; };
+		41DF789A1EFD467218492A56 /* DetectorToggle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetectorToggle.swift; sourceTree = "<group>"; };
+		B6219908E4D6AC2642B1F6C7 /* MotionMaskerIntegration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MotionMaskerIntegration.swift; sourceTree = "<group>"; };
+		23E8CA015DD0F7BD9AF9A156 /* TrackNetLite.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrackNetLite.swift; sourceTree = "<group>"; };
+		0AF76314E606A140340A2C48 /* YOLOv8CoreML.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YOLOv8CoreML.swift; sourceTree = "<group>"; };
+		C2F667B1C851B3D9BB4547CC /* best.mlpackage */ = {isa = PBXFileReference; lastKnownFileType = wrapper.mlpackage; path = ../web-prototype/models/best.mlpackage; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -131,10 +141,12 @@
 				40F25B8FA0C708D4CA482A29 /* DepthNetsView.swift */,
 				2B8F5D8654BE825C3119F8AD /* DepthTestingView.swift */,
 				7E8F54B89D255B987502F946 /* DepthTrajectoryTracker.swift */,
+				41DF789A1EFD467218492A56 /* DetectorToggle.swift */,
 				90FFE047F95C9EF9796165A2 /* FieldModel.swift */,
 				D64F48D56F237F5DB7CF5601 /* FieldView.swift */,
 				961DADC58A4008A194110042 /* LiDARCalibrator.swift */,
 				B0226C2E3E369932FCFC2B3C /* MotionMasker.swift */,
+				B6219908E4D6AC2642B1F6C7 /* MotionMaskerIntegration.swift */,
 				A30D55107E7C395E3DD6358E /* PhonePlacement.swift */,
 				A9D1F78DB551B6921B84DDD9 /* SampleBuffer.swift */,
 				C56FFB2AA2C00E453BBCA227 /* ScoringEngine.swift */,
@@ -142,6 +154,9 @@
 				821AA510F7C59C1681EEFCF9 /* ShotHUD.swift */,
 				6F34FCF088DD4EFF783643D2 /* StatsView.swift */,
 				43BDCBEA86A7C46FBA136ECF /* TestingView.swift */,
+				23E8CA015DD0F7BD9AF9A156 /* TrackNetLite.swift */,
+				0AF76314E606A140340A2C48 /* YOLOv8CoreML.swift */,
+				C2F667B1C851B3D9BB4547CC /* best.mlpackage */,
 			);
 			path = CricketNets;
 			sourceTree = "<group>";
@@ -278,7 +293,7 @@
 				7B2941E158A16B9C493F4D0F /* ScoringEngineTests.swift in Sources */,
 				A78C00A76436695A22F90F18 /* ShotAssemblerTests.swift in Sources */,
 			);
-			runOnlyForDeploymentPostprocessing = 0;
+				runOnlyForDeploymentPostprocessing = 0;
 		};
 		D389F182580E30C8940E9EBB /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
@@ -314,6 +329,11 @@
 				42414B11FB2D8D36FC8B44E6 /* ShotHUD.swift in Sources */,
 				781F1C1056DB6FF910F0C6A3 /* StatsView.swift in Sources */,
 				1BB2D55908F1B466738A3FB4 /* TestingView.swift in Sources */,
+				96D51DEEC9B3AADF6CFB37E0 /* DetectorToggle.swift in Sources */,
+				07A3F1B9C190EAE83A436CAB /* MotionMaskerIntegration.swift in Sources */,
+				A8610EFDBA9CC4B4050CF140 /* TrackNetLite.swift in Sources */,
+				4CC2113C67488E85AE0642B2 /* YOLOv8CoreML.swift in Sources */,
+				17103F193B09A669184E61BA /* best.mlpackage in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

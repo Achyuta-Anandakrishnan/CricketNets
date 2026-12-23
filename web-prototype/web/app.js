@@ -66,6 +66,11 @@ function runRate() {
 /** Record one delivery. `opts`: { runs, label, legal=true, wicket=false,
  *  extra=null ('wide'|'noball'), wagonAngle=null } */
 function recordBall(opts) {
+  // (a) No scoring after the match ends: once innings 2 is finished
+  // (target chased, all out, or overs done — or "End innings" was tapped
+  // in innings 2) the scoreboard is final. Buttons stay visible, so the
+  // guard lives here, covering every caller (pad, wicket, extras, auto).
+  if (match.finished) return;
   const runs = opts.runs || 0;
   const legal = opts.legal !== false;
   const overNo = Math.floor(match.legalBalls / 6) + 1;
@@ -75,6 +80,7 @@ function recordBall(opts) {
     runs, label: opts.label || String(runs),
     over: overNo, ballInOver,
     wicket: !!opts.wicket, extra: opts.extra || null,
+    wagonAngle: opts.wagonAngle != null ? opts.wagonAngle : null,
   };
   match.balls.push(entry);
   match.runs += runs;
@@ -115,12 +121,14 @@ function recordBall(opts) {
     match.wagon.push({ angleDeg: opts.wagonAngle, runs, boundary: runs >= 4 });
   }
 
+  match._redo = []; // a new ball makes redoing an undone ball impossible
   $('last-ball').textContent = entry.label;
   checkInningsEnd();
   renderScore();
   renderOverLog();
   renderWagon();
   renderScorecard();
+  saveMatch();
 }
 
 /** Runs in the current over, from its ball labels (W counts 0, "1wd" counts 1). */
@@ -172,11 +180,13 @@ function endInnings() {
   match.strikerIdx = 0; match.nextBatterNo = 3;
   match.nonStrikerIdx = 1;
   match.wagon = [];
+  match._redo = [];
   $('innings-state').textContent = '2nd innings — ' + match.teamB + ' batting, chasing ' + match.target;
   renderScore();
   renderOverLog();
   renderWagon();
   renderScorecard();
+  saveMatch();
 }
 
 function resultText() {
@@ -216,14 +226,17 @@ function undoLastBall() {
       match.finished = false;
       for (const b of prev) recordBallReplay(b);
       match._prevBalls = null; // further undos work on the restored list
+      match._redo = []; // the undone ball crossed an innings boundary; it cannot be redone
       $('last-ball').textContent = match.balls.length ? match.balls[match.balls.length - 1].label : '–';
       $('match-result').textContent = 'Match in progress.';
       renderScore(); renderOverLog(); renderWagon(); renderScorecard();
+      saveMatch();
       return removed;
     }
     return;
   }
   const removed = match.balls.pop();
+  (match._redo = match._redo || []).push(removed);
   // Rebuild this innings from scratch from the remaining balls.
   const kept = [...match.balls];
   const savedFirst = match.firstInningsScore;
@@ -249,7 +262,25 @@ function undoLastBall() {
   $('last-ball').textContent = match.balls.length ? match.balls[match.balls.length - 1].label : '–';
   $('match-result').textContent = match.finished ? resultText() : 'Match in progress.';
   renderScore(); renderOverLog(); renderWagon(); renderScorecard();
+  saveMatch();
   return removed;
+}
+
+/** Redo the last undone delivery (the counterpart to undoLastBall).
+ *  Only works within the current innings: undoing across the innings
+ *  boundary clears the redo stack, and so does scoring a new ball. */
+function redoLastBall() {
+  if (match.finished) return;
+  const redo = match._redo || [];
+  if (!redo.length) return;
+  const b = redo.pop();
+  // recordBallReplay restores the wagon dot from b.wagonAngle; do not push it twice.
+  recordBallReplay(b);
+  checkInningsEnd();
+  $('last-ball').textContent = b.label;
+  $('match-result').textContent = match.finished ? resultText() : 'Match in progress.';
+  renderScore(); renderOverLog(); renderWagon(); renderScorecard();
+  saveMatch();
 }
 
 /** Replay helper: same bookkeeping as recordBall but without wagon angles
@@ -257,6 +288,9 @@ function undoLastBall() {
 function recordBallReplay(b) {
   const runs = b.runs;
   match.balls.push(b);
+  if (b.wagonAngle != null) {
+    match.wagon.push({ angleDeg: b.wagonAngle, runs: b.runs, boundary: b.runs >= 4 });
+  }
   const legal = b.extra !== 'wide' && b.extra !== 'noball';
   match.runs += runs;
   match.currentOverBalls.push(b.label);
@@ -283,6 +317,74 @@ function recordBallReplay(b) {
       swapStrike();
     }
   }
+}
+
+/* ------------------------- persistence ------------------------- */
+
+// (c) Persist the match across reloads. Versioned key so a future
+// format change can ignore (not misread) an old save. Anything that
+// cannot be validated is dropped and the page starts a fresh match.
+const MATCH_STORAGE_KEY = 'cricket-nets-match-v1';
+
+function saveMatch() {
+  try {
+    const data = {
+      version: 1,
+      innings: match.innings, target: match.target,
+      teamA: match.teamA, teamB: match.teamB,
+      runs: match.runs, wkts: match.wkts, legalBalls: match.legalBalls,
+      balls: match.balls, overs: match.overs,
+      currentOverBalls: match.currentOverBalls,
+      batters: match.batters, strikerIdx: match.strikerIdx,
+      nonStrikerIdx: match.nonStrikerIdx, nextBatterNo: match.nextBatterNo,
+      wagon: match.wagon, firstInningsScore: match.firstInningsScore,
+      finished: match.finished,
+      redo: match._redo || [],
+    };
+    localStorage.setItem(MATCH_STORAGE_KEY, JSON.stringify(data));
+  } catch (e) {
+    // Private mode / full storage: scoring still works, it just won't persist.
+  }
+}
+
+function loadMatch() {
+  let data;
+  try {
+    const raw = localStorage.getItem(MATCH_STORAGE_KEY);
+    if (!raw) return false;
+    data = JSON.parse(raw);
+  } catch (e) {
+    return false;
+  }
+  if (!data || data.version !== 1 || (data.innings !== 1 && data.innings !== 2) ||
+      !Array.isArray(data.balls) || !Array.isArray(data.batters) ||
+      typeof data.runs !== 'number' || typeof data.wkts !== 'number') {
+    return false;
+  }
+  match.innings = data.innings;
+  match.target = data.target != null ? data.target : null;
+  match.teamA = data.teamA || 'Team A';
+  match.teamB = data.teamB || 'Team B';
+  match.runs = data.runs; match.wkts = data.wkts;
+  match.legalBalls = data.legalBalls || 0;
+  match.balls = data.balls; match.overs = data.overs || [];
+  match.currentOverBalls = data.currentOverBalls || [];
+  match.batters = data.batters;
+  match.strikerIdx = data.strikerIdx || 0;
+  match.nonStrikerIdx = data.nonStrikerIdx || 1;
+  match.nextBatterNo = data.nextBatterNo || 3;
+  match.wagon = data.wagon || [];
+  match.firstInningsScore = data.firstInningsScore || null;
+  match.finished = !!data.finished;
+  match._redo = Array.isArray(data.redo) ? data.redo : [];
+  match._prevBalls = null; // cross-innings undo needs the live list, not a saved one
+  $('team-a-name').value = match.teamA;
+  $('innings-state').textContent = match.innings === 2
+    ? '2nd innings — ' + match.teamB + ' batting, chasing ' + match.target
+    : '1st innings — ' + match.teamA + ' batting';
+  $('last-ball').textContent = match.balls.length ? match.balls[match.balls.length - 1].label : '–';
+  $('match-result').textContent = match.finished ? resultText() : 'Match in progress.';
+  return true;
 }
 
 /* ------------------------- rendering ------------------------- */
@@ -1194,9 +1296,11 @@ function bindUI() {
   $('btn-noball').addEventListener('click', () => recordBall({ runs: 1, label: '1nb', legal: false, extra: 'noball' }));
   $('btn-bye').addEventListener('click', () => recordBall({ runs: 1, label: '1b', extra: 'bye' }));
   $('btn-undo').addEventListener('click', undoLastBall);
+  const redoBtn = $('btn-redo');
+  if (redoBtn) redoBtn.addEventListener('click', redoLastBall);
   $('btn-end-innings').addEventListener('click', () => {
     if (match.innings === 1) endInnings();
-    else { match.finished = true; $('match-result').textContent = resultText(); renderScorecard(); }
+    else { match.finished = true; $('match-result').textContent = resultText(); renderScorecard(); saveMatch(); }
   });
   $('btn-accept-auto').addEventListener('click', () => {
     const runs = parseInt($('auto-suggest').dataset.runs, 10);
@@ -1205,7 +1309,10 @@ function bindUI() {
     $('auto-suggest').classList.add('hidden');
   });
   $('btn-dismiss-auto').addEventListener('click', () => $('auto-suggest').classList.add('hidden'));
-  $('btn-new-match').addEventListener('click', () => location.reload());
+  $('btn-new-match').addEventListener('click', () => {
+    try { localStorage.removeItem(MATCH_STORAGE_KEY); } catch (e) { /* ignore */ }
+    location.reload();
+  });
   $('team-a-name').addEventListener('input', (e) => { match.teamA = e.target.value || 'Team A'; renderScore(); });
 
   // Camera.
@@ -1271,6 +1378,7 @@ function bindUI() {
 }
 
 /* ------------------------- init ------------------------- */
+loadMatch();
 applyPreset('standard');
 renderFramesTable();
 renderScore();

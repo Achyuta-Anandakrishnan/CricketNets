@@ -59,6 +59,13 @@ final class CameraController: NSObject, ObservableObject {
         var seenShare: Double { framesSeen > 0 ? Double(ballSeen) / Double(framesSeen) : 0 }
     }
 
+    /// Which detector actually produced the last hit, for the picker HUD.
+    /// Published on the main thread from publish(); the router itself is
+    /// session-queue only, so captureOutput copies these out under a lock.
+    @Published var activeDetector: DetectorMode = .colourBlob
+    @Published var detectorFellBack = false
+    @Published var detectorMisses = 0
+
     /// Called once, shortly after a shot's sightings stop arriving, with the samples worth scoring.
     /// Wire this to scoring. Fires on the main thread.
     var onShotCompleted: (([BallPhysics.WorldSample]) -> Void)?
@@ -112,7 +119,30 @@ final class CameraController: NSObject, ObservableObject {
     /// What the tracker matches against, tolerances already scaled. Session-queue only.
     private var trackingProfile: BallProfile?
     /// Frame-to-frame continuity, so a blurred ball mid-flight isn't lost. Session-queue only.
+    /// Kept (not deleted) as the revert path: DetectorRouter owns its own
+    /// colour tracker internally, but restoring `tracker.track(...)` in
+    /// captureOutput is the two-line revert if the router misbehaves.
     private var tracker = BallTracker()
+
+    /// Detector choice + routing. Session-queue only, like `tracker`.
+    private var detectorRouter = DetectorRouter()
+    /// Main-thread settings store the picker binds to.
+    let detectorSettings = DetectorSettings()
+
+    /// Last router outcome, copied out of the session queue for publish().
+    /// Mirrors how `calibration` uses `calibrationLock`: never read
+    /// `detectorRouter` directly from the main thread.
+    private let detectorLock = NSLock()
+    private var _lastDetectorResult: DetectorResult?
+    private var _detectorMisses = 0
+    private var lastDetectorResult: DetectorResult? {
+        get { detectorLock.lock(); defer { detectorLock.unlock() }; return _lastDetectorResult }
+        set { detectorLock.lock(); _lastDetectorResult = newValue; detectorLock.unlock() }
+    }
+    private var detectorMissesSnapshot: Int {
+        get { detectorLock.lock(); defer { detectorLock.unlock() }; return _detectorMisses }
+        set { detectorLock.lock(); _detectorMisses = newValue; detectorLock.unlock() }
+    }
 
     /// The ball's colour profile. Set from ball calibration.
     var ballProfile: BallProfile? {
@@ -194,6 +224,7 @@ final class CameraController: NSObject, ObservableObject {
         sessionQueue.async { [weak self] in
             self?.session.stopRunning()
             self?.tracker.reset()
+            self?.detectorRouter.reset()
         }
     }
 
@@ -201,6 +232,7 @@ final class CameraController: NSObject, ObservableObject {
 
     private func configureAndRun() {
         tracker.reset()   // don't follow a prediction left over from a previous session
+        detectorRouter.reset()
 
         // Already set up? Just resume — this happens when returning from LiDAR calibration.
         if isConfigured {
@@ -283,7 +315,7 @@ final class CameraController: NSObject, ObservableObject {
         cooldownTimer = nil
         cooldownRemaining = 0
         isCoolingDown = false
-        sessionQueue.async { [weak self] in self?.tracker.reset() }
+        sessionQueue.async { [weak self] in self?.tracker.reset(); self?.detectorRouter.reset() }
     }
 
     /// After a shot is recorded, ignore tracking for a few seconds so retrieving the ball / the net
@@ -294,7 +326,7 @@ final class CameraController: NSObject, ObservableObject {
         hasTrajectory = false
         cooldownRemaining = cooldownSeconds
         isCoolingDown = true
-        sessionQueue.async { [weak self] in self?.tracker.reset() }
+        sessionQueue.async { [weak self] in self?.tracker.reset(); self?.detectorRouter.reset() }
         cooldownTimer?.invalidate()
         cooldownTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
@@ -335,19 +367,35 @@ extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
         let height = CVPixelBufferGetHeight(pixelBuffer)
         let size = CGSize(width: width, height: height)
 
-        guard let profile = trackingProfile else {
-            // Nothing calibrated: there is no colour to look for, so say so rather than tracking
-            // whatever moves — the old behaviour, which mostly found nets and clothing.
+        // YOLO (and auto, which may pick YOLO) needs no colour calibration —
+        // the model was trained on cricket balls. Every other mode does, so
+        // keep the old "nothing calibrated, track nothing" guard for them.
+        // NOTE: this is a deliberate deviation from INTEGRATION-PATCH.md
+        // Step 2, which kept the guard for all modes; keeping it would
+        // have made .yolo unusable before ball calibration.
+        let mode = detectorSettings.snapshot.mode
+        let profile = trackingProfile
+        if profile == nil && mode != .yolo && mode != .auto {
+            // Nothing calibrated: there is no colour to look for, so say so
+            // rather than tracking whatever moves — the old behaviour, which
+            // mostly found nets and clothing.
             publish(nil, followed: false, sample: nil, frameSize: size)
             return
         }
 
-        // Follow the ball from where it was when possible; a full-frame scan is the fallback. This
-        // is what keeps a motion-blurred ball from dropping out mid-flight.
-        guard let hit = tracker.track(in: pixelBuffer, profile: profile, time: time) else {
+        // Route the frame to the selected detector. The router returns the
+        // same BallDetector.Detection the tracker returned, so everything
+        // below this line is unchanged.
+        detectorRouter.settings = detectorSettings.snapshot
+        guard let hit = detectorRouter.detect(sampleBuffer: sampleBuffer,
+                                              profile: profile, time: time) else {
+            detectorMissesSnapshot = detectorRouter.consecutiveMisses
+            lastDetectorResult = nil
             publish(nil, followed: false, sample: nil, frameSize: size)
             return
         }
+        detectorMissesSnapshot = detectorRouter.consecutiveMisses
+        lastDetectorResult = hit
 
         // A followed hit is already trusted — it was found where the ball was predicted to be, and
         // at a plausible size — so the frame-coverage check that guards a global scan doesn't apply.
@@ -369,6 +417,13 @@ extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
                          tooBroad: Bool = false) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            // HUD state from the router, copied out under the lock in
+            // captureOutput (never read the router from the main thread).
+            if let result = lastDetectorResult {
+                activeDetector = result.source
+                detectorFellBack = result.fellBackToColour
+            }
+            detectorMisses = detectorMissesSnapshot
             funnel.framesSeen += 1
             if found != nil {
                 funnel.ballSeen += 1

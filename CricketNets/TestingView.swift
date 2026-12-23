@@ -104,8 +104,13 @@ struct TestingView: View {
     }
 
     private var panel: some View {
-        VStack(spacing: 12) {
-            TunableSlider(
+        ScrollView {
+            VStack(spacing: 12) {
+                DetectorPickerView(settings: camera.detectorSettings,
+                                   activeSource: camera.activeDetector,
+                                   fellBackToColour: camera.detectorFellBack,
+                                   consecutiveMisses: camera.detectorMisses)
+                TunableSlider(
                 title: "How fussy about colour",
                 value: $tolerance,
                 range: 0.5...8,
@@ -128,6 +133,7 @@ struct TestingView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button("Reset counts") { camera.resetCounters() }
                 .font(.caption2).buttonStyle(.bordered).tint(.white)
+            }
         }
         .padding()
         .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 16))

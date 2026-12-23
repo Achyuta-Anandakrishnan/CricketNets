@@ -18,6 +18,12 @@ targets:
     platform: iOS
     sources:
       - CricketNets
+      # YOLOv8 CoreML model: already in the repo at web-prototype/models/,
+      # referenced here (not duplicated) so the CricketNets target compiles
+      # it into the bundle as best.mlmodelc; YOLOv8CoreMLDetector loads it
+      # as model name "best". The four detector .swift files live in
+      # CricketNets/ and are picked up by the folder source above.
+      - web-prototype/models/best.mlpackage
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
