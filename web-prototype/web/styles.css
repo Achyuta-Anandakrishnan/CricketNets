@@ -158,13 +158,22 @@ main { padding: 16px; max-width: 960px; margin: 0 auto; }
   aspect-ratio: 16 / 9;
 }
 .camera-wrap video, .camera-wrap canvas {
-  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
+  position: absolute; inset: 0; width: 100%; height: 100%;
 }
+/* The video is stretched to fill (not cover-cropped): the CV pipeline
+   processes the full frame stretched to 320x180, so the picture on
+   screen must be the same full frame — otherwise tap-to-calibrate
+   samples a different pixel than the one shown (cover crops a 4:3
+   camera stream in this 16:9 box). The overlay canvas is exactly
+   16:9 (640x360), so cover is a no-op for it. */
+.camera-wrap video { object-fit: fill; }
+.camera-wrap canvas { object-fit: cover; }
 .camera-wrap canvas { pointer-events: none; }
 .track-overlay {
   position: absolute; left: 10px; top: 10px;
   background: rgba(0,0,0,0.65); color: #fff;
   padding: 4px 10px; border-radius: 6px; font-size: 0.9rem;
+  pointer-events: none; /* taps anywhere in the wrap reach the video, for tap-to-calibrate */
 }
 .camera-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .cal-status { display: grid; gap: 4px; }

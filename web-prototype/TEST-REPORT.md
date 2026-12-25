@@ -319,3 +319,249 @@ What is verified by reading instead:
 - NOT TESTED HERE: live camera, real nets footage, Xcode compile,
   phone inference speed, LiDAR, static HTTP serving (stopped after
   execution-risk notice — see §4).
+
+---
+
+## Dec 25, 2026 entry — thorough audit + build (web + iOS read, web fixed)
+
+Scope: `web/` (`index.html`, `app.js`, `styles.css`, `models/best.onnx`),
+`ios/` (all four Swift files, read-only), and GitHub main + the live
+Vercel deployment. No GitHub push, no Vercel deploy, no iOS file changes.
+Harness: `harness-dec25.js` in the repo root (DOM/canvas stubs, vm
+context, 88 checks); ONNX script: `onnx-check-dec25.py` (onnxruntime
+1.32). All local files were first synced FROM GitHub main — see §14.
+
+### 14. Drift: local was behind GitHub main, and the shared Vercel URL is stale
+
+- GitHub main HEAD is `30e1b586` (Dec 23, by the user): "Integrate YOLO
+  detector into CricketNets target + web fixes (match-end guard, redo,
+  persistence, wagon-wheel phone overflow)". Local files were still the
+  Dec 21 state (app.js 1280 lines vs 1388 on main). Synced local from
+  main before auditing (app.js/index.html/styles.css + top-level copies).
+- The Dec 23 commit also integrated the four detector Swift files into
+  the real target (`CricketNets/DetectorToggle.swift` etc. at repo root);
+  `web-prototype/ios/` copies are byte-identical to the target copies.
+- **Vercel drift — the URL the user was given is stale.** The shared
+  link `cricket-nets-scoring-ixbkxdht0-achyuta-anandakrishnans-projects.vercel.app`
+  is a deployment-specific URL pinned to the FIRST deployment: its
+  `app.js` (fetched Dec 25, 15:29 UTC) is the Dec 17 code — no match-end
+  guard, no redo, no persistence, no wagonAngle per ball, old extras
+  formula, old undo, no `hsvToRgb`/`prevMasks`. The production alias
+  `cricket-nets-scoring.vercel.app` serves the current Dec 23 code
+  (guard + redo + persistence confirmed in the fetched file, 15:30 UTC).
+  **Share the production alias, not the ix… URL, until a redeploy
+  re-points it.** The Dec 21 + Dec 23 + Dec 25 fixes are NOT in the
+  ix… deployment.
+
+### 15. Node harness — 88 checks, 0 failures after fixes
+
+Rebuilt from scratch (`harness-dec25.js`; the Dec 21 harness was in
+/tmp and got wiped). Covers scoring core, wickets/innings/chase, undo
+across the boundary (incl. wagon survival), redo, match-end guard,
+undo-after-manual-end, persistence round-trip + malformed-save
+rejection + team-rename persistence, sim-mode camera button,
+extras-with-runs, displacement speed, detector modes (colour/motion/
+heatmap, flood-fill edge wrap), DOM IDs, and new-button presence.
+Before fixes: 73 pass / 15 fail; every failure traced to a real bug
+below (§16). After fixes: **88/88**.
+
+### 16. Bugs found and fixed in web/app.js (+ index.html / styles.css)
+
+Severity: H = breaks tracking/scoring in normal use, M = wrong
+behaviour in a real flow, L = edge case / polish.
+
+1. **[H] Colour detection cost 65–122 ms/frame once calibrated.**
+   `detectBall` called `rgbToHsv()` (one `{h,s,v}` object per pixel)
+   plus a `[r,g,b]` array per pixel — 57,600 allocations/frame. With
+   the ball colour locked, colour mode measured 65.7 ms, colour+bg
+   121.9 ms on this VM. Fix: `buildColourLut()` — a 32×32×32 RGB LUT
+   built once per calibration (35 ms one-time), hot loop is one LUT
+   read (~0.4 ms). `colorMatches()` is now allocation-free (raw r/g/b
+   args, inline HSV) and is only used to build the LUT and in
+   `measureBlobRadius`.
+2. **[H] `Math.abs()` costs ~230 ns/call in this VM's vm context**
+   (172,800 calls = ~40 ms/frame). The bg-subtraction loop was
+   42–44 ms with `Math.abs`, 0.4 ms with a ternary absolute.
+   Fix: ternary absolute in the bg loop and in `colorMatches()`.
+   This is an environment quirk (plain V8 inlines Math.abs), but the
+   ternary is identical everywhere else, so it stays.
+3. **[M] Entering sim mode disabled Start camera forever.**
+   `enterSimulationMode()` set `btn-camera.disabled = true` and
+   nothing re-enabled it (Stop camera re-disabled it right after
+   `stopCamera()` enabled it). Fix: sim mode stops any live stream
+   and leaves Start camera enabled. Guarded against the double-rAF
+   loop this re-enables: `cam.loopAlive` tracks a live loop, and
+   `startCamera`/`enterSimulationMode` only start a loop when none
+   is alive.
+4. **[M] Tap-to-calibrate sampled the wrong pixel on 4:3 cameras.**
+   Video used `object-fit: cover` in a 16:9 box (crops a 4:3 stream)
+   while `onVideoTap` and the processing frame use the full stretched
+   frame. Fix: video `object-fit: fill` (display = processing frame);
+   canvas keeps cover (640×360 is exactly 16:9).
+5. **[M] Undo after manually ending innings 2 with 0 balls resurrected
+   innings 1.** The boundary-undo branch fired whenever innings 2 had
+   0 balls and `_prevBalls` existed, even after a manual End innings
+   (finished=true). Fix: boundary branch now requires `!match.finished`.
+6. **[M] `loadMatch()` accepted malformed saves.** Only version/shape
+   of the top level was checked; a ball entry `{runs:'x'}` loaded
+   and poisoned the score (runs 99 in the harness). Fix: per-entry
+   validation of balls/batters/currentOverBalls; the whole save is
+   rejected on any malformed entry. Storage bumped to v2 (see 8).
+7. **[L] Team rename was not persisted.** The name input handler
+   called `renderScore()` but not `saveMatch()`. Fix: one line.
+8. **[M] Over totals were computed from labels, not runs.**
+   `overRuns()` used `parseInt(label)` — correct for all existing
+   labels, but '4nb' parses to 4 while the over conceded 5. Fix:
+   `currentOverBalls` now stores ball entries (not label strings);
+   `overRuns()` sums `entry.runs`; renderers map entries via
+   `ballLabel()` (strings still tolerated). Storage key bumped to
+   `cricket-nets-match-v2` / version 2 because the saved format
+   changed; v1 saves are ignored (fresh match), as the key comment
+   anticipates.
+9. **[M] Extras with bat/byes runs could not be scored.**
+   No-ball + boundary (5/7 team runs) and wide + byes (2/3 runs)
+   had no buttons, and `recordBall` credited `runs - penalty` to the
+   striker — wrong for wide + byes (byes are not bat runs). Fix:
+   `opts.batRuns` override (stored per entry, honoured by replay,
+   so undo/redo stay exact) + four buttons: 4 off no-ball, 6 off
+   no-ball, Wide + 1 bye, Wide + 2 byes.
+10. **[M] Speed came from streak length, not displacement.**
+    `updateTrack` estimated speed as streak-px × fps, which assumes
+    the exposure lasts a whole frame — wrong at high fps. Fix: speed
+    is now measured from displacement between sightings
+    (px/ms × 3 m / 320 px → km/h), with the streak estimate kept
+    only for the first sighting and a 250 km/h sanity cap so a
+    mis-detection jump cannot report an absurd speed. Harness:
+    20 px in 16.7 ms → ~40 km/h; teleport ignored.
+11. **[L] "Capture empty net" worked with no camera.** `btn-cal-bg`
+    was enabled on page load and silently no-op'd before the video
+    played. Fix: disabled until the camera is running.
+12. **[L] Dead trackCanvas click listener.** `.camera-wrap canvas`
+    has `pointer-events: none`, so the overlay tap handler never
+    fired (taps reach the video underneath instead). Removed the dead
+    listener; added `pointer-events: none` to `.track-overlay` so
+    taps on the overlay text also reach the video.
+13. **[L] Hybrid label overclaimed.** The select said "Hybrid (colour
+    + motion + heatmap)" but the implementation is colour + motion
+    only. Relabelled "Hybrid (colour + motion)".
+14. **[L] `measureBlobRadius` walked only +x.** A tap near the ball's
+    right edge under-measured the radius. Now walks both directions
+    and takes the max.
+15. **[L] Stale `recordBallReplay` comment** said wagon angles "are
+    not stored per ball" — they are since Dec 23. Comment corrected.
+16. **[L] The ~0.6 ms/frame claim was unmeasured in the UI.**
+    The camera tab and pipeline notes stated ~0.6 ms/frame as fact;
+    Dec 21 measured 2.8–3.8 ms and this audit measured 65–122 ms
+    before fixes. Copy softened to "a few ms/frame"; the code comment
+    now cites the Dec 25 measurement (§17).
+
+### 17. Detector timing after fixes (Node, this VM — not phone speed)
+
+200 runs/mode, 320×180 synthetic frame with a red ball, colour
+calibrated (LUT built once, 35 ms one-time at first colour frame):
+
+| mode | ms/frame | before fix |
+|---|---|---|
+| no colour, no bg | 0.60 | 0.84–1.92 |
+| colour (LUT) | 1.92 | 65.7 |
+| colour + bg (LUT) | 1.61 | 121.9 |
+| motion (bg only) | 0.95 | 42.5 |
+| heatmap (LUT) | 1.79 | ~48 |
+| hybrid (LUT) | 1.02 | 62.2 |
+
+The old ~0.6 ms claim is now roughly true here (0.6–1.9 ms). Phone
+speed still unverified — Safari/JSC will differ, measure on device.
+`detectBall` still allocates 5–6 Uint8Arrays (57,600 B each) per frame;
+at these timings that is not the bottleneck, left as is.
+
+### 18. ONNX re-run — best.onnx — PASS, unchanged
+
+Same file (md5 `d9c67c615b865c86d38a7809e462c610`), onnxruntime 1.32,
+web letterbox replicated exactly, threshold 0.25. Flat red 0.55–0.64
+PASS (centre/left/right), flat white 0.59 PASS, small r6 0.199 miss
+(unchanged — distant ball risk stands), realistic red 0.54–0.85 PASS,
+empty net 0.001 clean, letterboxed noise 0.002 clean, full-frame noise
+0.81 (worst-case artefact, unchanged). Timing on VM CPU: mean
+163.5 ms/inference (5 runs: 116–215 ms) — variance across runs is
+large (118.6 Dec 17, 613 Dec 21, 163.5 today); none of these is phone
+speed. Realistic r14 scored 0.54 today vs 0.82 Dec 21 — the synthetic
+rendering differs slightly between runs, not the model (same md5).
+
+### 19. Static serving — PASS
+
+Local http.server on 127.0.0.1: `index.html` 200 (11,825 bytes),
+`app.js` 200 (66,161 bytes), `styles.css` 200 (7,271 bytes),
+`models/best.onnx` 200 (12,238,037 bytes). CDN `ort.min.js` tag
+present; YOLO still needs internet on first load.
+
+### 20. iOS — read-only audit (no files changed)
+
+Consistency with the web logic: detector cases match (colour /
+motion / 3-frame ×2 / YOLO / auto on iOS vs colour / motion /
+3-frame / YOLO / hybrid on web — web has no auto mode, by design);
+`fallbackMissLimit = 3` both sides; YOLO model name `"best"` both
+sides; YOLO threshold 0.25 both sides. Two findings, listed for the
+Xcode pass, NOT fixed here:
+
+1. **[M, iOS] Motion mode is dead — `MotionMaskerIntegration.isEnabled`
+   is never set to true.** `DetectorRouter` calls
+   `motion.updateSettings(...)` every frame but nothing ever sets
+   `motion.isEnabled`, and nothing propagates
+   `settings.motionMaskEnabled` (the picker toggle) into it.
+   `motionRegion(from:)` returns nil when disabled, so `.motionMask`
+   misses every frame and falls back to colour after 3 misses — the
+   white-ball mode never actually runs. Fix (one line in
+   `DetectorToggle.swift`, in `detect()` before routing):
+   `motion.isEnabled = settings.motionMaskEnabled || chosen == .motionMask`.
+   Verify on device after applying.
+2. **[L, iOS] Threshold-dial ambiguity (from Dec 17, still open):**
+   `modelConfidenceThreshold: 0.5` (temporal) vs
+   `yoloConfidenceThreshold: 0.25` (YOLO) — the picker shows both
+   sliders in the right modes; confirm on device that the YOLO
+   slider drives YOLO and the model slider drives the temporal
+   modes, not vice versa.
+3. **[Check, iOS] `YOLOv8CoreMLDetector.loadModel`** looks up
+   `.mlpackage` first, then `.mlmodelc`, then `MLModel(contentsOf:)`.
+   Xcode compiles a bundled .mlpackage to .mlmodelc, so the fallback
+   path is the one that will actually run — verify the model loads
+   on device (HUD shows "YOLO: model not loaded" if not).
+4. **[Check, iOS] `TrackNetLiteDetector.predictOnly`** returns a
+   Detection with `pixelCount: 0, totalMatched: 0, scannedPixels: 1`.
+   It is only used when `followed == true`, so the router's
+   `looksLikeABall` guard passes on `followed` — but confirm
+   `ShotAssembler` never divides by `pixelCount` for a coasted hit.
+5. Web/iOS wording drift: the web heatmap is honestly labelled a
+   "stand-in, not trained weights"; iOS `TrackNetLite` is equally
+   honest in its header. No drift.
+
+### 21. Still open / phone-only (unchanged from Dec 17/21, plus new)
+
+- Live camera, real nets footage, Xcode ⌘B compile (no swiftc on
+  this VM), Neural Engine timing, LiDAR, ball calibration in real
+  light, real A/B at 60/90/120 km/h, white vs red ball.
+- Small/distant ball (r6, 12 px in 320-space) still misses YOLO at
+  0.25 (ONNX 0.199) — test a far ball on the phone.
+- `autoScoreFromLanding` still uses `Math.random()` for the
+  fielder-catch outcome (0 vs 1) — non-deterministic by design;
+  its suggestion is approximate, and the landing-distance scale
+  (PROC px vs field-canvas px) is uncalibrated.
+- Speed from displacement needs real two-frame sightings to be
+  trusted; the streak fallback is still an approximation.
+- The Dec 23 persistence still cannot undo across the innings
+  boundary after a reload (`_prevBalls` is deliberately not saved).
+- Vercel: the shared ix… URL serves the Dec 17 build (§14) — the
+  Dec 21/23/25 fixes are live only on the production alias until a
+  redeploy. Not fixed here (no deploy in this task).
+
+### 22. Files changed (Dec 25, local only — NOT pushed, NOT deployed)
+
+- `web/app.js` (1388 → ~1500 lines) + top-level `app.js` re-synced
+  (identical copies, verified by diff).
+- `web/index.html` + top-level `index.html` re-synced (4 new extras
+  buttons, btn-cal-bg disabled by default, hybrid label, ~0.6 ms
+  copy softened).
+- `web/styles.css` + top-level `styles.css` re-synced (video
+  object-fit fill, overlay pointer-events none).
+- `harness-dec25.js`, `onnx-check-dec25.py` added at repo root
+  (harness + ONNX scripts, so they survive /tmp wipes).
+- iOS files: unchanged. `models/`: unchanged (same best.onnx md5).

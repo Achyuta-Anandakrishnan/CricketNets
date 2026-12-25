@@ -81,16 +81,23 @@ function recordBall(opts) {
     over: overNo, ballInOver,
     wicket: !!opts.wicket, extra: opts.extra || null,
     wagonAngle: opts.wagonAngle != null ? opts.wagonAngle : null,
+    // batRuns is stored so undo/redo replay credits the striker exactly.
+    // It differs from runs - penalty only for wides with byes (byes are
+    // not bat runs) — see the Wide + byes buttons. When absent (old
+    // saves), replay falls back to runs - penalty.
+    batRuns: null, // set below, once the penalty is known
   };
   match.balls.push(entry);
   match.runs += runs;
-  match.currentOverBalls.push(entry.label);
+  match.currentOverBalls.push(entry);
 
   // Batting card: runs off the bat go to the striker. The 1-run penalty
   // for a wide / no-ball is NOT a batter run, and a wide never swaps the
   // strike (the batters didn't run); byes do count as runs run.
   const penalty = (opts.extra === 'wide' || opts.extra === 'noball') ? 1 : 0;
-  const batRuns = opts.extra === 'bye' ? 0 : runs - penalty;
+  const batRuns = opts.batRuns != null ? opts.batRuns
+    : (opts.extra === 'bye' ? 0 : runs - penalty);
+  entry.batRuns = batRuns;
   if (opts.extra !== 'wide') striker().balls += 1;
   striker().runs += batRuns;
 
@@ -131,9 +138,17 @@ function recordBall(opts) {
   saveMatch();
 }
 
-/** Runs in the current over, from its ball labels (W counts 0, "1wd" counts 1). */
-function overRuns(labels) {
-  return labels.reduce((sum, l) => sum + (parseInt(l, 10) || 0), 0);
+/** Runs in the current over, from its ball entries (not the labels:
+ *  a label like '4nb' parses to 4 but the over conceded 5).
+ *  String labels are still tolerated for old saves. */
+function overRuns(entries) {
+  return entries.reduce((sum, e) =>
+    sum + (typeof e === 'object' && e !== null ? (e.runs || 0) : (parseInt(e, 10) || 0)), 0);
+}
+
+/** Display label for a ball entry (or a plain label string from an old save). */
+function ballLabel(b) {
+  return typeof b === 'string' ? b : b.label;
 }
 
 function swapStrike() {
@@ -211,7 +226,7 @@ function undoLastBall() {
     // that ended the previous innings (endInnings cleared match.balls).
     // Step back across the boundary by restoring that innings, minus
     // its last ball. Only valid before any ball of the new innings.
-    if (match.innings === 2 && match._prevBalls && match._prevBalls.length && match.legalBalls === 0) {
+    if (match.innings === 2 && !match.finished && match._prevBalls && match._prevBalls.length && match.legalBalls === 0) {
       const prev = match._prevBalls;
       const removed = prev.pop();
       match.innings = 1; match.target = null; match.firstInningsScore = null;
@@ -283,8 +298,9 @@ function redoLastBall() {
   saveMatch();
 }
 
-/** Replay helper: same bookkeeping as recordBall but without wagon angles
- *  (they are not stored per ball) and without re-triggering innings-end. */
+/** Replay helper: same bookkeeping as recordBall, but without
+ *  re-triggering innings-end (the caller decides that). Wagon dots are
+ *  restored from the stored per-ball wagonAngle. */
 function recordBallReplay(b) {
   const runs = b.runs;
   match.balls.push(b);
@@ -293,9 +309,10 @@ function recordBallReplay(b) {
   }
   const legal = b.extra !== 'wide' && b.extra !== 'noball';
   match.runs += runs;
-  match.currentOverBalls.push(b.label);
+  match.currentOverBalls.push(b);
   const penalty = (b.extra === 'wide' || b.extra === 'noball') ? 1 : 0;
-  const batRuns = b.extra === 'bye' ? 0 : runs - penalty;
+  const batRuns = b.batRuns != null ? b.batRuns
+    : (b.extra === 'bye' ? 0 : runs - penalty);
   if (b.extra !== 'wide') striker().balls += 1;
   striker().runs += batRuns;
   if (b.wicket) {
@@ -324,12 +341,14 @@ function recordBallReplay(b) {
 // (c) Persist the match across reloads. Versioned key so a future
 // format change can ignore (not misread) an old save. Anything that
 // cannot be validated is dropped and the page starts a fresh match.
-const MATCH_STORAGE_KEY = 'cricket-nets-match-v1';
+// v2: currentOverBalls stores ball entries (with runs), not label
+// strings, so over totals stay right for labels like '4nb' (5 runs).
+const MATCH_STORAGE_KEY = 'cricket-nets-match-v2';
 
 function saveMatch() {
   try {
     const data = {
-      version: 1,
+      version: 2,
       innings: match.innings, target: match.target,
       teamA: match.teamA, teamB: match.teamB,
       runs: match.runs, wkts: match.wkts, legalBalls: match.legalBalls,
@@ -356,9 +375,15 @@ function loadMatch() {
   } catch (e) {
     return false;
   }
-  if (!data || data.version !== 1 || (data.innings !== 1 && data.innings !== 2) ||
+  if (!data || data.version !== 2 || (data.innings !== 1 && data.innings !== 2) ||
       !Array.isArray(data.balls) || !Array.isArray(data.batters) ||
-      typeof data.runs !== 'number' || typeof data.wkts !== 'number') {
+      !Array.isArray(data.currentOverBalls) || !Array.isArray(data.overs) ||
+      typeof data.runs !== 'number' || typeof data.wkts !== 'number' ||
+      typeof data.legalBalls !== 'number' ||
+      !data.balls.every((b) => b && typeof b.runs === 'number' && typeof b.label === 'string') ||
+      !data.batters.every((b) => b && typeof b.name === 'string' &&
+        typeof b.runs === 'number' && typeof b.balls === 'number') ||
+      !data.currentOverBalls.every((b) => b && typeof b.runs === 'number' && typeof b.label === 'string')) {
     return false;
   }
   match.innings = data.innings;
@@ -398,7 +423,7 @@ function renderScore() {
   $('striker-runs').textContent = striker().runs + ' (' + striker().balls + ')';
   $('nonstriker-name').textContent = nonStriker().name;
   $('nonstriker-runs').textContent = nonStriker().runs + ' (' + nonStriker().balls + ')';
-  $('this-over').textContent = match.currentOverBalls.length ? match.currentOverBalls.join(' ') : '–';
+  $('this-over').textContent = match.currentOverBalls.length ? match.currentOverBalls.map(ballLabel).join(' ') : '–';
 
   const chase = $('chase-line');
   if (match.innings === 2 && match.target != null) {
@@ -423,7 +448,7 @@ function renderOverLog() {
   if (!rows.length) { list.innerHTML = '<p class="muted">No balls bowled yet.</p>'; return; }
   list.innerHTML = rows.map((o) =>
     '<div class="over-row"><b>Over ' + o.overNo + (o.live ? ' *' : '') + '</b>' +
-    '<span class="balls">' + o.balls.join(' ') + '</span>' +
+    '<span class="balls">' + o.balls.map(ballLabel).join(' ') + '</span>' +
     '<span>' + o.runs + ' runs</span></div>'
   ).join('');
 }
@@ -485,7 +510,12 @@ function renderScorecard() {
 /*   4. prediction — constant-velocity Kalman-lite bridges missed      */
 /*      frames so one dropped frame doesn't lose the track.            */
 /*                                                                     */
-/* Target: ~0.6 ms/frame at 320x180. Full-res would cost ~10x more.    */
+/* Target: a few ms/frame at 320x180. Measured Dec 25 in Node on this
+ *  VM, after the LUT + ternary-abs fixes: 0.6 ms (no colour/bg) to
+ *  1.9 ms (colour calibrated) per frame. The old ~0.6 ms claim was
+ *  accidentally right, but only after those fixes — before them the
+ *  colour path cost 65–122 ms/frame here. Phone numbers still need a
+ *  real-device measurement. Full-res would cost ~10x more.    */
 /*                                                                     */
 /* LiDAR note: a browser CANNOT pull raw LiDAR. On a real iPhone the   */
 /* native app uses ARKit sceneDepth for the same job (depth per pixel  */
@@ -515,6 +545,7 @@ const cam = {
   // trained YOLOv8 cricket-ball model (best.onnx, CoreML on iOS).
   detectorMode: 'colour',
   yoloMisses: 0,            // consecutive YOLO misses; >=3 falls back to colour
+  loopAlive: false,         // a cameraLoop rAF callback is still queued/running
 };
 
 /** YOLOv8 (ONNX Runtime Web) state. Honest by design: if the model
@@ -569,9 +600,12 @@ async function startCamera() {
   cam.frames = 0; cam.fpsWindowStart = performance.now();
   $('track-overlay').textContent = 'Tracking — calibrate the empty net first';
   $('btn-stop-cam').disabled = false;
+  $('btn-cal-bg').disabled = false;
   $('btn-cal-ball').disabled = false;
   $('btn-camera').disabled = true;
-  requestAnimationFrame(cameraLoop);
+  // The sim loop may already be running (Start camera from sim mode):
+  // starting a second rAF loop would process every frame twice.
+  if (!cam.loopAlive) requestAnimationFrame(cameraLoop);
 }
 
 function stopCamera() {
@@ -579,26 +613,38 @@ function stopCamera() {
   cam.stream = null; cam.running = false; cam.mode = 'off';
   $('track-overlay').textContent = 'Camera off';
   $('btn-stop-cam').disabled = true;
+  $('btn-cal-bg').disabled = true;
   $('btn-cal-ball').disabled = true;
   $('btn-camera').disabled = false;
 }
 
-/** Simulation fallback: animated ball on the track canvas, same detectors. */
+/** Simulation fallback: animated ball on the track canvas, same detectors.
+ *  Stops any live camera stream (no point burning the camera while the
+ *  sim runs) and leaves Start camera enabled — entering sim mode used
+ *  to disable it with no way back except a page reload. */
 function enterSimulationMode(note) {
+  if (cam.stream) cam.stream.getTracks().forEach((t) => t.stop());
+  cam.stream = null;
   cam.mode = 'sim';
   cam.running = true;
   const n = $('cam-note');
   n.textContent = note || 'Simulation mode — no camera. The native iPhone app would use ARKit sceneDepth (LiDAR) here; the browser cannot pull raw LiDAR.';
   n.classList.remove('hidden');
   $('track-overlay').textContent = 'Simulation mode';
-  $('btn-camera').disabled = true;
+  $('btn-camera').disabled = false;
+  $('btn-cal-bg').disabled = true;
+  $('btn-cal-ball').disabled = true;
   $('btn-stop-cam').disabled = false;
   cam.frames = 0; cam.fpsWindowStart = performance.now();
-  requestAnimationFrame(cameraLoop);
+  // Same single-loop rule as startCamera: if a loop is already alive
+  // (e.g. switching from camera to sim), it picks up the new mode on
+  // its next frame — do not start a second one.
+  if (!cam.loopAlive) requestAnimationFrame(cameraLoop);
 }
 
 function cameraLoop(t) {
-  if (!cam.running) return;
+  if (!cam.running) { cam.loopAlive = false; return; }
+  cam.loopAlive = true;
   const t0 = performance.now();
   if (cam.mode === 'camera') {
     processVideoFrame();
@@ -638,11 +684,8 @@ function rgbToHsv(r, g, b) {
   return { h, s: max ? d / max : 0, v: max };
 }
 
-/** Luma-normalised colour distance: compare chroma (hue + saturation) and
- *  ignore most of the brightness, so a ball in sun vs shade still matches.
- *  Target luma is computed from the target HSV converted back to RGB —
- *  NOT v*255 (for a saturated red ball v*255 is ~200 while its real luma
- *  is ~81, which used to make colour matching fail on red balls). */
+/** HSV -> RGB (0..255). Used for the target luma only (once, cached) —
+ *  never in the per-pixel loop. */
 function hsvToRgb(h, s, v) {
   const c = v * s, x = c * (1 - Math.abs(((h / 60) % 2) - 1)), m = v - c;
   let r = 0, g = 0, b = 0;
@@ -652,13 +695,54 @@ function hsvToRgb(h, s, v) {
   return [(r + m) * 255, (g + m) * 255, (b + m) * 255];
 }
 
-function colorMatches(px, target) {
-  const { h, s, v } = rgbToHsv(px[0], px[1], px[2]);
-  let dh = Math.abs(h - target.h);
+/** Colour-match lookup table: the per-pixel test is a LUT read, not a
+ *  per-pixel HSV conversion. Evaluating colorMatches() on all 57,600
+ *  pixels costs ~50–100 ms/frame on this VM (float division +
+ *  Math.max/min run ~500 ns/iteration here) — far too slow for 60 fps.
+ *  The LUT quantises RGB to 5 bits/channel (32x32x32 = 32,768 entries,
+ *  built once per calibration by evaluating colorMatches at each grid
+ *  centre) and the hot loop becomes a few integer ops + one array read
+ *  (~0.4 ms/frame). The 8-step quantisation is small next to the hue
+ *  (25°+), saturation (0.35) and luma (110) tolerances. */
+function buildColourLut(target) {
+  const lut = new Uint8Array(32 * 32 * 32);
+  for (let r5 = 0; r5 < 32; r5++) {
+    for (let g5 = 0; g5 < 32; g5++) {
+      for (let b5 = 0; b5 < 32; b5++) {
+        const idx = (r5 << 10) | (g5 << 5) | b5;
+        lut[idx] = colorMatches(r5 * 8 + 4, g5 * 8 + 4, b5 * 8 + 4, target) ? 1 : 0;
+      }
+    }
+  }
+  return lut;
+}
+
+/** Luma-normalised colour distance: compare chroma (hue + saturation) and
+ *  ignore most of the brightness, so a ball in sun vs shade still matches.
+ *  Target luma is computed from the target HSV converted back to RGB —
+ *  NOT v*255 (for a saturated red ball v*255 is ~200 while its real luma
+ *  is ~81, which used to make colour matching fail on red balls).
+ *  Hot path: takes raw r/g/b numbers and computes HSV inline with no
+ *  object or array allocation — the old version called rgbToHsv() (one
+ *  {h,s,v} object per pixel) and took a [r,g,b] array, which cost
+ *  ~65 ms/frame at 320x180 once the ball colour was calibrated. */
+function colorMatches(r, g, b, target) {
+  const rn = r / 255, gn = g / 255, bn = b / 255;
+  const max = Math.max(rn, gn, bn), min = Math.min(rn, gn, bn);
+  const d = max - min;
+  let h = 0;
+  if (d) {
+    if (max === rn) h = ((gn - bn) / d) % 6;
+    else if (max === gn) h = (bn - rn) / d + 2;
+    else h = (rn - gn) / d + 4;
+    h *= 60; if (h < 0) h += 360;
+  }
+  const s = max ? d / max : 0;
+  let dh = h - target.h; if (dh < 0) dh = -dh; // (no Math.abs: ~230 ns/call here — see bg loop)
   if (dh > 180) dh = 360 - dh;
   // Hue tolerance widens when saturation is low (grey-ish pixels have noisy hue).
   const hueTol = 25 + (1 - s) * 40;
-  const luma = 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2];
+  const luma = 0.299 * r + 0.587 * g + 0.114 * b;
   // Target luma is computed once and cached on the target object —
   // colorMatches runs per pixel, so converting HSV->RGB every call
   // would cost a full extra pass over the frame.
@@ -668,7 +752,8 @@ function colorMatches(px, target) {
   }
   const targetLuma = target._luma;
   // Luma-normalised: allow the ball to be brighter/darker, but not wildly so.
-  return dh < hueTol && Math.abs(s - target.s) < 0.35 && Math.abs(luma - targetLuma) < 110;
+  const ds = s - target.s, dl = luma - targetLuma;
+  return dh < hueTol && (ds < 0 ? -ds : ds) < 0.35 && (dl < 0 ? -dl : dl) < 110;
 }
 
 /** One processing pass over the current reduced-res frame.
@@ -686,17 +771,27 @@ function detectBall(img, mode) {
   const W = PROC_W, H = PROC_H;
   // Step 1+2: background subtraction AND colour match in a single pass,
   // kept as two separate masks so the detector mode can choose.
+  // The colour test is a LUT read (see buildColourLut) — a per-pixel
+  // HSV conversion here costs ~50 ms/frame, the LUT ~0.4 ms.
+  const lut = cam.ballColor
+    ? (cam._colourLutTarget === cam.ballColor ? cam._colourLut
+      : (cam._colourLutTarget = cam.ballColor, cam._colourLut = buildColourLut(cam.ballColor)))
+    : null;
   const bgMask = new Uint8Array(W * H);
   const colourMask = new Uint8Array(W * H);
   for (let i = 0; i < W * H; i++) {
     const p = i * 4;
     if (cam.bgFrame) {
-      const d = Math.abs(data[p] - cam.bgFrame[p]) +
-                Math.abs(data[p + 1] - cam.bgFrame[p + 1]) +
-                Math.abs(data[p + 2] - cam.bgFrame[p + 2]);
-      if (d > 60) bgMask[i] = 1; // moved since the empty-net capture
+      // NOTE: no Math.abs() here — on this VM Math.abs() costs ~230 ns
+      // per call in the VM context (172,800 calls = ~40 ms/frame);
+      // the ternary absolute is ~200x faster there and identical
+      // everywhere else. Byte diffs are in [-255, 255].
+      let d0 = data[p] - cam.bgFrame[p]; if (d0 < 0) d0 = -d0;
+      let d1 = data[p + 1] - cam.bgFrame[p + 1]; if (d1 < 0) d1 = -d1;
+      let d2 = data[p + 2] - cam.bgFrame[p + 2]; if (d2 < 0) d2 = -d2;
+      if (d0 + d1 + d2 > 60) bgMask[i] = 1; // moved since the empty-net capture
     }
-    if (cam.ballColor && colorMatches([data[p], data[p + 1], data[p + 2]], cam.ballColor)) {
+    if (lut && lut[((data[p] >> 3) << 10) | ((data[p + 1] >> 3) << 5) | (data[p + 2] >> 3)]) {
       colourMask[i] = 1;
     }
   }
@@ -723,7 +818,7 @@ function detectBall(img, mode) {
 
   // Step 2 (cont.): connected-component labelling (4-neighbour flood fill),
   // keeping the largest blob. At 320x180 this is a few hundred ops, not
-  // thousands — the main reason the pipeline hits ~0.6 ms/frame.
+  // thousands.
   // Neighbours are guarded by x so a blob on the left edge cannot wrap
   // around to the right edge of the previous row (and vice versa).
   const seen = new Uint8Array(W * H);
@@ -776,15 +871,26 @@ function updateTrack(cand, now) {
       const dt = Math.max(1, now - tr.lastSeen);
       tr.vx = (cand.x - tr.x) / dt;
       tr.vy = (cand.y - tr.y) / dt;
+      // Speed from displacement between sightings: px/ms * (3 m across
+      // the frame width) -> m/s -> km/h. This is a real measurement,
+      // unlike the streak-length estimate below, which assumes the
+      // exposure lasts a whole frame (wrong at high fps, where the
+      // exposure is much shorter than the frame interval). A jump that
+      // implies > 250 km/h is a mis-detection, not a ball — ignore it.
+      const dispKmh = Math.hypot(tr.vx, tr.vy) * (3 / PROC_W) * 1000 * 3.6;
+      if (dispKmh <= 250) {
+        cam.lastSpeedKmh = dispKmh;
+        $('cam-speed').textContent = Math.round(dispKmh) + ' km/h';
+      }
     }
     tr.x = cand.x; tr.y = cand.y; tr.lastSeen = now;
     tr.trail.push({ x: cand.x, y: cand.y });
     if (tr.trail.length > 24) tr.trail.shift();
     cam.detections += 1;
     $('cam-detections').textContent = cam.detections;
-    // Speed estimate from streak length: px per frame * (3 m across the
-    // frame width) * fps -> m/s -> km/h.
-    if (cand.streak && cam.fps > 0) {
+    // First sighting (no velocity yet): fall back to the streak-length
+    // estimate — px per frame * (3 m across the frame) * fps -> km/h.
+    if (cand.streak && cam.fps > 0 && cam.lastSpeedKmh == null) {
       const metresPerPx = 3 / PROC_W;
       const kmh = cand.length * metresPerPx * cam.fps * 3.6;
       cam.lastSpeedKmh = kmh;
@@ -1027,7 +1133,9 @@ function onVideoTap(ev) {
   $('track-overlay').textContent = 'Ball locked — tracking live';
 }
 
-/** Rough blob radius from the tap point: walk outward while colour matches. */
+/** Rough blob radius from the tap point: walk outward in both
+ *  directions while colour matches. (Walking only +x under-measures
+ *  when the tap lands near the ball's right edge.) */
 function measureBlobRadius(img, cx, cy) {
   const data = img.data;
   const p0 = (cy * PROC_W + cx) * 4;
@@ -1035,8 +1143,13 @@ function measureBlobRadius(img, cx, cy) {
   let r = 0;
   for (let d = 1; d < 40; d++) {
     const p = (cy * PROC_W + Math.min(PROC_W - 1, cx + d)) * 4;
-    if (!colorMatches([data[p], data[p + 1], data[p + 2]], target)) break;
+    if (!colorMatches(data[p], data[p + 1], data[p + 2], target)) break;
     r = d;
+  }
+  for (let d = 1; d < 40; d++) {
+    const p = (cy * PROC_W + Math.max(0, cx - d)) * 4;
+    if (!colorMatches(data[p], data[p + 1], data[p + 2], target)) break;
+    r = Math.max(r, d);
   }
   return Math.max(2, r);
 }
@@ -1295,6 +1408,14 @@ function bindUI() {
   $('btn-wide').addEventListener('click', () => recordBall({ runs: 1, label: '1wd', legal: false, extra: 'wide' }));
   $('btn-noball').addEventListener('click', () => recordBall({ runs: 1, label: '1nb', legal: false, extra: 'noball' }));
   $('btn-bye').addEventListener('click', () => recordBall({ runs: 1, label: '1b', extra: 'bye' }));
+  // Extras with bat/byes runs — the plain Wide / No-ball buttons above
+  // only cover the 1-run penalty. A boundary off a no-ball is penalty +
+  // bat runs (4nb = 5 team runs, 4 to the batter); byes off a wide are
+  // penalty + byes, none to the batter (batRuns: 0).
+  $('btn-4nb').addEventListener('click', () => recordBall({ runs: 5, label: '4nb', legal: false, extra: 'noball', batRuns: 4 }));
+  $('btn-6nb').addEventListener('click', () => recordBall({ runs: 7, label: '6nb', legal: false, extra: 'noball', batRuns: 6 }));
+  $('btn-wide-1bye').addEventListener('click', () => recordBall({ runs: 2, label: '2wd', legal: false, extra: 'wide', batRuns: 0 }));
+  $('btn-wide-byes').addEventListener('click', () => recordBall({ runs: 3, label: '3wd', legal: false, extra: 'wide', batRuns: 0 }));
   $('btn-undo').addEventListener('click', undoLastBall);
   const redoBtn = $('btn-redo');
   if (redoBtn) redoBtn.addEventListener('click', redoLastBall);
@@ -1313,7 +1434,7 @@ function bindUI() {
     try { localStorage.removeItem(MATCH_STORAGE_KEY); } catch (e) { /* ignore */ }
     location.reload();
   });
-  $('team-a-name').addEventListener('input', (e) => { match.teamA = e.target.value || 'Team A'; renderScore(); });
+  $('team-a-name').addEventListener('input', (e) => { match.teamA = e.target.value || 'Team A'; renderScore(); saveMatch(); });
 
   // Camera.
   $('btn-camera').addEventListener('click', startCamera);
@@ -1324,10 +1445,6 @@ function bindUI() {
   $('btn-cal-bg').addEventListener('click', captureBackground);
   $('btn-cal-ball').addEventListener('click', armBallCalibration);
   video.addEventListener('click', onVideoTap);
-  trackCanvas.addEventListener('click', (ev) => {
-    // Tapping the overlay canvas is the same as tapping the video.
-    onVideoTap(ev);
-  });
 
   // Field.
   $('field-preset').addEventListener('change', (e) => applyPreset(e.target.value));

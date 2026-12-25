@@ -74,6 +74,10 @@
         <button class="btn" id="btn-wide">Wide (+1)</button>
         <button class="btn" id="btn-noball">No-ball (+1)</button>
         <button class="btn" id="btn-bye">Bye / leg-bye</button>
+        <button class="btn" id="btn-4nb">4 off no-ball</button>
+        <button class="btn" id="btn-6nb">6 off no-ball</button>
+        <button class="btn" id="btn-wide-1bye">Wide + 1 bye</button>
+        <button class="btn" id="btn-wide-byes">Wide + 2 byes</button>
       </div>
       <div id="auto-suggest" class="auto-suggest hidden">
         <span>Camera suggests: <b id="auto-suggest-text">–</b></span>
@@ -99,7 +103,7 @@
     <h2>Camera &amp; ball tracking</h2>
     <p class="hint">
       Point the camera down the net at the crease. The pipeline runs on a reduced-resolution
-      frame so it stays near <b>~0.6&nbsp;ms/frame</b> on a modern phone.
+      frame so it stays fast on a modern phone (a few ms/frame at 320&times;180).
     </p>
     <div class="camera-wrap">
       <video id="video" playsinline muted autoplay></video>
@@ -107,7 +111,7 @@
       <div id="track-overlay" class="track-overlay">Camera off</div>
     </div>
     <div class="camera-controls">
-      <button id="btn-cal-bg" class="btn">1 · Capture empty net</button>
+      <button id="btn-cal-bg" class="btn" disabled>1 · Capture empty net</button>
       <button id="btn-cal-ball" class="btn" disabled>2 · Hold ball at crease, then tap it</button>
       <button id="btn-stop-cam" class="btn" disabled>Stop camera</button>
     </div>
@@ -118,7 +122,7 @@
           <option value="motion">Motion mask — white ball</option>
           <option value="heatmap">3-frame heatmap (stand-in, not trained weights)</option>
           <option value="yolo">YOLOv8 — trained cricket-ball model</option>
-          <option value="hybrid">Hybrid (colour + motion + heatmap)</option>
+          <option value="hybrid">Hybrid (colour + motion)</option>
         </select>
       </label>
       <span id="detector-status" class="muted">Detector: colour</span>
@@ -155,7 +159,7 @@
         <li><b>Prediction</b> — a constant-velocity predictor bridges frames where the ball is
             missed, so one dropped frame doesn't lose the track.</li>
         <li><b>Reduced resolution</b> — all of this runs at 320&times;180, which is why it costs
-            ~0.6&nbsp;ms/frame instead of ~10&nbsp;ms at full res.</li>
+            a few ms/frame instead of ~10&times; more at full res.</li>
       </ol>
     </details>
   </section>
