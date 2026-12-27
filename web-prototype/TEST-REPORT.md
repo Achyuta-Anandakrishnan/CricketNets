@@ -565,3 +565,81 @@ Xcode pass, NOT fixed here:
 - `harness-dec25.js`, `onnx-check-dec25.py` added at repo root
   (harness + ONNX scripts, so they survive /tmp wipes).
 - iOS files: unchanged. `models/`: unchanged (same best.onnx md5).
+
+## UI pass — Dec 27, 2026 (local only — NOT pushed, NOT deployed)
+
+Goal: look/feel like a real product on a phone. No logic touched.
+
+### 23. What changed
+
+`web/styles.css` — full rewrite, same class names (the app.js contract):
+- Mobile-first: 44px minimum tap targets on all buttons/tabs, 64px run
+  buttons, press states (scale 0.96–0.97), focus-visible rings, safe-area
+  insets (notch + home indicator).
+- Tabs are now sticky at the top (always reachable); header stays simple.
+- Scoreboard is a dark-green hero card: white 3.25rem score, striker
+  marked with a green dot (first batter row), chase target as a
+  full-width gold banner so it can't be missed mid-chase. On phones the
+  Undo/Redo/End-innings buttons wrap into a row under the score.
+- Scoring pad: extras are now a 2-column grid on phones (4 columns on
+  wider screens) instead of a wrapping flex row; Wicket is red-tinted;
+  4 stays gold, 6 stays green.
+- Camera: status pill (track-overlay) restyled as a rounded chip that
+  wraps instead of clipping; calibration status is now 2-column stat
+  cards (3 on wider screens); camera controls flex to full width.
+  Landscape + short screens: the 16:9 camera box caps at 62vh so the
+  controls stay visible when the phone is rotated.
+- Field: canvas gets `touch-action: none` so dragging a fielder on touch
+  no longer scrolls the page.
+- Speed lab: range slider has a fat 32px hit area; stats are a 2-column
+  grid; frames table scrolls horizontally inside a wrapper instead of
+  forcing page overflow.
+- Scorecard tables scroll horizontally inside their container.
+- Dark mode via `prefers-color-scheme` (same green/gold system, dark
+  surfaces); reduced-motion disables the panel animation and press
+  transforms.
+- All fixed px widths audited: team-name input has max-width 100%,
+  tables' min-widths (340/420px) live inside horizontal-scroll
+  containers — no page-level horizontal overflow by construction.
+
+`web/index.html` — 3 small edits only, no IDs added/removed/renamed:
+- `<meta name="theme-color" content="#14532d">` (browser chrome matches).
+- Title "Cricket Nets — Scoring" and header sub drops "web prototype"
+  (the footer still discloses it is a prototype + the LiDAR/browser
+  limitation; honest-limits copy in Speed lab untouched).
+- Frames-caught table wrapped in `<div class="table-scroll">`.
+
+`web/app.js` — UNCHANGED (0 lines). No scoring, detector, or ID changes.
+
+Top-level `index.html` / `styles.css` re-synced identical to `web/`
+(diff-verified), matching the repo's existing convention.
+
+### 24. Tests (Dec 27)
+
+- `node --check web/app.js` — PASS.
+- `node harness-dec25.js` — **88 passed, 0 failed** (unchanged from Dec 25).
+- HTML parsed with python html.parser — no unclosed/stray tags.
+- Static layout audit (Node): all 47 classes used in index.html are
+  defined in styles.css; all 70 `$()` IDs in app.js exist in index.html;
+  sticky tabs / safe-area / landscape cap / dark mode / field
+  touch-action all present in the stylesheet.
+- Visual check: NO headless browser exists on this VM (no chromium,
+  firefox, or playwright), so no rendered screenshot was possible.
+  Layout was verified statically only — a real phone render is still
+  owed (see §25).
+
+### 25. Still needs a phone to verify
+
+- Render on a real iPhone at 390px width: scoreboard, scoring pad, and
+  tabs for overflow/clipping; dark-mode appearance; sticky tabs while
+  scrolling the Score tab.
+- Camera tab in portrait AND landscape: overlay pill position, controls
+  reachable, tap-to-calibrate still samples the right pixel
+  (object-fit: fill unchanged).
+- Field dragging on touch (touch-action: none) — does a fielder drag
+  actually move without scrolling?
+- Speed-lab slider thumb size on iOS Safari; extras grid tap targets
+  with real thumbs.
+- Nothing in this pass changes detector/scoring behaviour, so the
+  Dec 25 phone-only list (live camera, real nets, A/B at 60/90/120,
+  small ball) is unchanged.

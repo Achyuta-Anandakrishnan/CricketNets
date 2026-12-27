@@ -3,7 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<title>Cricket Nets — Scoring Prototype</title>
+<meta name="theme-color" content="#14532d">
+<title>Cricket Nets — Scoring</title>
 <link rel="stylesheet" href="styles.css">
 <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.0/dist/ort.min.js"></script>
 </head>
@@ -11,7 +12,7 @@
 <header class="topbar">
   <div>
     <h1>🏏 Cricket Nets Scoring</h1>
-    <p class="sub">10-over match &middot; camera ball tracking &middot; web prototype</p>
+    <p class="sub">10-over match &middot; camera ball tracking</p>
   </div>
   <div class="topbar-actions">
     <button id="btn-camera" class="btn primary">Start camera</button>
@@ -222,10 +223,12 @@
       <div>Frames caught: <b id="speed-frames">–</b></div>
     </div>
     <h3>Frames caught vs speed</h3>
+    <div class="table-scroll">
     <table class="frames-table" id="frames-table">
       <thead><tr><th>Speed</th><th>60 fps</th><th>120 fps</th><th>240 fps</th></tr></thead>
       <tbody></tbody>
     </table>
+    </div>
     <p class="hint">
       Honest limits (3&nbsp;m visible flight): 60&nbsp;fps is reliable to ~81&nbsp;km/h and usable
       to ~130&nbsp;km/h; 30&nbsp;fps roughly halves that. Full-pace bowling needs the native
