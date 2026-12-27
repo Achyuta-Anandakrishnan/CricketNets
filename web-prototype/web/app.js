@@ -96,7 +96,7 @@ function recordBall(opts) {
   // strike (the batters didn't run); byes do count as runs run.
   const penalty = (opts.extra === 'wide' || opts.extra === 'noball') ? 1 : 0;
   const batRuns = opts.batRuns != null ? opts.batRuns
-    : (opts.extra === 'bye' ? 0 : runs - penalty);
+    : batRunsOf({ runs, extra: opts.extra || null });
   entry.batRuns = batRuns;
   if (opts.extra !== 'wide') striker().balls += 1;
   striker().runs += batRuns;
@@ -155,6 +155,27 @@ function swapStrike() {
   const tmp = match.strikerIdx;
   match.strikerIdx = match.nonStrikerIdx;
   match.nonStrikerIdx = tmp;
+}
+
+/** Bat runs for a ball entry: the stored override when present, else
+ *  runs minus the 1-run wide/no-ball penalty (byes are never bat runs).
+ *  Shared by recordBall, the replay path and the scorecard extras, so
+ *  the three can never disagree about what counts as a bat run. */
+function batRunsOf(b) {
+  if (b.batRuns != null) return b.batRuns;
+  if (b.extra === 'bye') return 0;
+  const penalty = (b.extra === 'wide' || b.extra === 'noball') ? 1 : 0;
+  return b.runs - penalty;
+}
+
+/** Escape text interpolated into innerHTML (team names typed by the
+ *  user, ball labels read back from a saved match). The names are the
+ *  user's own input on their own page, but they persist in
+ *  localStorage, so a '<img onerror=...>' team name must render as
+ *  text, not markup. */
+function escapeHtml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
 function checkInningsEnd() {
@@ -241,7 +262,14 @@ function undoLastBall() {
       match.finished = false;
       for (const b of prev) recordBallReplay(b);
       match._prevBalls = null; // further undos work on the restored list
-      match._redo = []; // the undone ball crossed an innings boundary; it cannot be redone
+      // The undone ball CAN be redone: it crossed the innings boundary,
+      // so redo must re-end innings 1 after replaying it. Mark it so
+      // redoLastBall knows (the flag rides on the entry, so it also
+      // survives a reload — the redo stack is persisted). Any redo
+      // entries from innings 2, undone earlier, stay underneath it in
+      // the stack, in order.
+      removed.endedInnings = true;
+      (match._redo = match._redo || []).push(removed);
       $('last-ball').textContent = match.balls.length ? match.balls[match.balls.length - 1].label : '–';
       $('match-result').textContent = 'Match in progress.';
       renderScore(); renderOverLog(); renderWagon(); renderScorecard();
@@ -291,7 +319,19 @@ function redoLastBall() {
   const b = redo.pop();
   // recordBallReplay restores the wagon dot from b.wagonAngle; do not push it twice.
   recordBallReplay(b);
-  checkInningsEnd();
+  // A ball undone across the innings boundary must re-end innings 1
+  // when redone — including a manual End innings, which no automatic
+  // condition (all out / overs done / chased) would re-trigger.
+  // endInnings() clears the redo stack, which would lose any innings-2
+  // balls undone before the boundary undo, so stash them and restore
+  // them once innings 2 is back.
+  const pendingRedo = match._redo;
+  if (b.endedInnings && match.innings === 1) {
+    endInnings();
+  } else {
+    checkInningsEnd();
+  }
+  if (match.innings === 2 && pendingRedo.length) match._redo = pendingRedo;
   $('last-ball').textContent = b.label;
   $('match-result').textContent = match.finished ? resultText() : 'Match in progress.';
   renderScore(); renderOverLog(); renderWagon(); renderScorecard();
@@ -311,8 +351,7 @@ function recordBallReplay(b) {
   match.runs += runs;
   match.currentOverBalls.push(b);
   const penalty = (b.extra === 'wide' || b.extra === 'noball') ? 1 : 0;
-  const batRuns = b.batRuns != null ? b.batRuns
-    : (b.extra === 'bye' ? 0 : runs - penalty);
+  const batRuns = batRunsOf(b);
   if (b.extra !== 'wide') striker().balls += 1;
   striker().runs += batRuns;
   if (b.wicket) {
@@ -343,6 +382,8 @@ function recordBallReplay(b) {
 // cannot be validated is dropped and the page starts a fresh match.
 // v2: currentOverBalls stores ball entries (with runs), not label
 // strings, so over totals stay right for labels like '4nb' (5 runs).
+// prevBalls (the finished innings-1 ball list) is saved too, so undo
+// across the innings boundary survives a reload.
 const MATCH_STORAGE_KEY = 'cricket-nets-match-v2';
 
 function saveMatch() {
@@ -359,11 +400,45 @@ function saveMatch() {
       wagon: match.wagon, firstInningsScore: match.firstInningsScore,
       finished: match.finished,
       redo: match._redo || [],
+      // The finished innings-1 ball list, so undo can still step back
+      // across the innings boundary after a reload (it used to live
+      // only in memory and was lost on every reload).
+      prevBalls: match._prevBalls || null,
     };
     localStorage.setItem(MATCH_STORAGE_KEY, JSON.stringify(data));
   } catch (e) {
     // Private mode / full storage: scoring still works, it just won't persist.
   }
+}
+
+/** Strict per-entry validation for saved data. A save is only trusted
+ *  if every entry it carries is well-formed; the whole save is
+ *  rejected on any malformed entry (a single bad ball used to poison
+ *  the score). Aggregates (runs, wickets, overs, wagon, batters) are
+ *  NOT trusted at all — they are rebuilt by replaying the ball list,
+ *  so a save whose totals disagree with its balls heals itself instead
+ *  of showing a wrong score. */
+function isBallEntry(b) {
+  return !!b && typeof b === 'object' &&
+    typeof b.runs === 'number' && Number.isInteger(b.runs) && b.runs >= 0 &&
+    typeof b.label === 'string' &&
+    (b.wicket === undefined || typeof b.wicket === 'boolean') &&
+    (b.extra === undefined || b.extra === null ||
+      b.extra === 'wide' || b.extra === 'noball' || b.extra === 'bye') &&
+    (b.batRuns === undefined || b.batRuns === null ||
+      (typeof b.batRuns === 'number' && Number.isInteger(b.batRuns) && b.batRuns >= 0)) &&
+    (b.wagonAngle === undefined || b.wagonAngle === null ||
+      (typeof b.wagonAngle === 'number' && Number.isFinite(b.wagonAngle))) &&
+    (b.over === undefined || (typeof b.over === 'number' && Number.isInteger(b.over) && b.over >= 1)) &&
+    (b.ballInOver === undefined || (typeof b.ballInOver === 'number' && Number.isInteger(b.ballInOver) && b.ballInOver >= 1));
+}
+
+function isBatterEntry(b) {
+  return !!b && typeof b === 'object' && typeof b.name === 'string' &&
+    typeof b.runs === 'number' && Number.isInteger(b.runs) && b.runs >= 0 &&
+    typeof b.balls === 'number' && Number.isInteger(b.balls) && b.balls >= 0 &&
+    (b.out === undefined || typeof b.out === 'boolean') &&
+    (b.howOut === undefined || typeof b.howOut === 'string');
 }
 
 function loadMatch() {
@@ -378,31 +453,64 @@ function loadMatch() {
   if (!data || data.version !== 2 || (data.innings !== 1 && data.innings !== 2) ||
       !Array.isArray(data.balls) || !Array.isArray(data.batters) ||
       !Array.isArray(data.currentOverBalls) || !Array.isArray(data.overs) ||
+      !Array.isArray(data.wagon) ||
       typeof data.runs !== 'number' || typeof data.wkts !== 'number' ||
       typeof data.legalBalls !== 'number' ||
-      !data.balls.every((b) => b && typeof b.runs === 'number' && typeof b.label === 'string') ||
-      !data.batters.every((b) => b && typeof b.name === 'string' &&
-        typeof b.runs === 'number' && typeof b.balls === 'number') ||
-      !data.currentOverBalls.every((b) => b && typeof b.runs === 'number' && typeof b.label === 'string')) {
+      !data.balls.every(isBallEntry) ||
+      !data.batters.every(isBatterEntry) ||
+      !data.currentOverBalls.every(isBallEntry) ||
+      !data.overs.every((o) => o && typeof o === 'object' &&
+        typeof o.overNo === 'number' && typeof o.runs === 'number' &&
+        Array.isArray(o.balls) && o.balls.every(isBallEntry)) ||
+      !data.wagon.every((w) => w && typeof w === 'object' &&
+        typeof w.angleDeg === 'number' && typeof w.runs === 'number') ||
+      (data.redo !== undefined && (!Array.isArray(data.redo) || !data.redo.every(isBallEntry))) ||
+      (data.prevBalls !== undefined && data.prevBalls !== null &&
+        (!Array.isArray(data.prevBalls) || !data.prevBalls.every(isBallEntry))) ||
+      (data.firstInningsScore !== undefined && data.firstInningsScore !== null &&
+        (typeof data.firstInningsScore !== 'object' ||
+          typeof data.firstInningsScore.runs !== 'number' ||
+          typeof data.firstInningsScore.wkts !== 'number'))) {
+    return false;
+  }
+  // Innings 2 without a first-innings score (or a target) is not a
+  // match the app could have saved — reject it rather than showing a
+  // chase against nothing (resultText would crash on a null score).
+  if (data.innings === 2 && (!data.firstInningsScore || typeof data.target !== 'number')) {
     return false;
   }
   match.innings = data.innings;
-  match.target = data.target != null ? data.target : null;
-  match.teamA = data.teamA || 'Team A';
-  match.teamB = data.teamB || 'Team B';
-  match.runs = data.runs; match.wkts = data.wkts;
-  match.legalBalls = data.legalBalls || 0;
-  match.balls = data.balls; match.overs = data.overs || [];
-  match.currentOverBalls = data.currentOverBalls || [];
-  match.batters = data.batters;
-  match.strikerIdx = data.strikerIdx || 0;
-  match.nonStrikerIdx = data.nonStrikerIdx || 1;
-  match.nextBatterNo = data.nextBatterNo || 3;
-  match.wagon = data.wagon || [];
-  match.firstInningsScore = data.firstInningsScore || null;
-  match.finished = !!data.finished;
-  match._redo = Array.isArray(data.redo) ? data.redo : [];
-  match._prevBalls = null; // cross-innings undo needs the live list, not a saved one
+  match.target = data.innings === 2 ? data.target : null;
+  match.teamA = typeof data.teamA === 'string' && data.teamA ? data.teamA : 'Team A';
+  match.teamB = typeof data.teamB === 'string' && data.teamB ? data.teamB : 'Team B';
+  match.firstInningsScore = data.innings === 2 ? data.firstInningsScore : null;
+  match._prevBalls = (data.prevBalls && data.prevBalls.length) ? [...data.prevBalls] : null;
+  match._redo = Array.isArray(data.redo) ? [...data.redo] : [];
+  // Rebuild this innings from its balls instead of trusting the saved
+  // aggregates: runs, wickets, overs, batters and wagon dots are all
+  // re-derived, so a save whose totals disagree with its balls heals.
+  // Saved batters / overs / wagon / currentOverBalls are validated
+  // above for shape, then ignored — replay regenerates them.
+  match.runs = 0; match.wkts = 0; match.legalBalls = 0;
+  match.balls = []; match.overs = []; match.currentOverBalls = [];
+  match.batters = [
+    { name: 'Batter 1', runs: 0, balls: 0, out: false, howOut: '' },
+    { name: 'Batter 2', runs: 0, balls: 0, out: false, howOut: '' },
+  ];
+  match.strikerIdx = 0; match.nextBatterNo = 3; match.wagon = [];
+  match.nonStrikerIdx = 1;
+  match.finished = false;
+  for (const b of data.balls) recordBallReplay(b);
+  // A save that could only exist by hand-editing (innings 1 already
+  // over: 10 wickets or 60 balls) is recovered the way the app would
+  // have ended it, instead of letting an 11th over be scored.
+  if (match.innings === 1 && (match.wkts >= MAX_WICKETS || match.legalBalls >= MAX_OVERS * 6)) {
+    endInnings();
+  } else if (match.innings === 2) {
+    const autoEnd = match.wkts >= MAX_WICKETS || match.legalBalls >= MAX_OVERS * 6 ||
+      (match.target != null && match.runs >= match.target);
+    match.finished = !!data.finished || autoEnd;
+  }
   $('team-a-name').value = match.teamA;
   $('innings-state').textContent = match.innings === 2
     ? '2nd innings — ' + match.teamB + ' batting, chasing ' + match.target
@@ -448,7 +556,7 @@ function renderOverLog() {
   if (!rows.length) { list.innerHTML = '<p class="muted">No balls bowled yet.</p>'; return; }
   list.innerHTML = rows.map((o) =>
     '<div class="over-row"><b>Over ' + o.overNo + (o.live ? ' *' : '') + '</b>' +
-    '<span class="balls">' + o.balls.map(ballLabel).join(' ') + '</span>' +
+    '<span class="balls">' + o.balls.map((b) => escapeHtml(ballLabel(b))).join(' ') + '</span>' +
     '<span>' + o.runs + ' runs</span></div>'
   ).join('');
 }
@@ -486,17 +594,21 @@ function renderScorecard() {
     '<td>' + (b.out ? b.howOut : 'not out') + '</td>' +
     '<td>' + b.runs + '</td><td>' + b.balls + '</td></tr>'
   ).join('');
+  // Extras = team runs that are not bat runs (penalty + byes). A wide
+  // with 2 byes is 3 extras, not 1; a boundary off a no-ball is 1
+  // (the penalty — the 4/6 are bat runs). batRunsOf shares the
+  // recordBall fallback, so old saves without batRuns still count right.
   const extras = match.balls
     .filter((b) => b.extra)
-    .reduce((n, b) => n + (b.extra === 'bye' ? b.runs : 1), 0); // wide/no-ball = 1 penalty run; byes count in full
+    .reduce((n, b) => n + (b.runs - batRunsOf(b)), 0);
   body.innerHTML =
-    '<h3>' + (match.innings === 1 ? match.teamA : match.teamB) + ' — ' +
+    '<h3>' + escapeHtml(match.innings === 1 ? match.teamA : match.teamB) + ' — ' +
     match.runs + '/' + match.wkts + ' (' + oversString() + ' ov)</h3>' +
     '<table><thead><tr><th>Batter</th><th>Dismissal</th><th>R</th><th>B</th></tr></thead>' +
     '<tbody>' + battingRows + '</tbody></table>' +
     '<p>Extras: ' + extras + ' &middot; Run rate: ' + runRate() + '</p>' +
     (match.firstInningsScore
-      ? '<p>1st innings: ' + match.teamA + ' ' + match.firstInningsScore.runs + '/' + match.firstInningsScore.wkts + '</p>'
+      ? '<p>1st innings: ' + escapeHtml(match.teamA) + ' ' + match.firstInningsScore.runs + '/' + match.firstInningsScore.wkts + '</p>'
       : '');
 }
 
@@ -546,6 +658,7 @@ const cam = {
   detectorMode: 'colour',
   yoloMisses: 0,            // consecutive YOLO misses; >=3 falls back to colour
   loopAlive: false,         // a cameraLoop rAF callback is still queued/running
+  starting: false,          // startCamera is awaiting getUserMedia/play
 };
 
 /** YOLOv8 (ONNX Runtime Web) state. Honest by design: if the model
@@ -560,6 +673,8 @@ const yolo = {
   busy: false,              // an inference is in flight; skip frames until done
   lastConf: null,
   lastMs: null,
+  lastAttemptMs: 0,         // throttles reload attempts after a failed load
+  consecErrors: 0,          // consecutive inference errors; 3 drops the session
 };
 const YOLO_INPUT = 640;     // imgsz used at export
 const YOLO_CONF = 0.25;     // Ultralytics default confidence threshold
@@ -575,6 +690,12 @@ const procCtx = procCanvas.getContext('2d', { willReadFrequently: true });
 /** Ask for the highest frame rate the device offers: 240, then 120, then 60.
  *  Most browsers clamp to 60; the fallback chain is the honest attempt. */
 async function startCamera() {
+  // Double-tap guard: two concurrent starts would open two streams
+  // and queue two rAF loops (the button stays enabled until the first
+  // getUserMedia resolves). The second call is a no-op.
+  if (cam.starting) return;
+  cam.starting = true;
+  $('btn-camera').disabled = true;
   const rates = [240, 120, 60];
   let lastErr = null;
   for (const fps of rates) {
@@ -589,12 +710,26 @@ async function startCamera() {
   }
   if (!cam.stream) {
     // Permission denied / no camera: fall back to simulation, clearly labelled.
+    cam.starting = false;
     enterSimulationMode('Camera unavailable (' + (lastErr && lastErr.name ? lastErr.name : 'no camera') +
       '). Simulation mode is running instead — the native iPhone app would use ARKit sceneDepth here.');
     return;
   }
-  video.srcObject = cam.stream;
-  await video.play();
+  try {
+    video.srcObject = cam.stream;
+    await video.play();
+  } catch (e) {
+    // play() can reject after a granted stream (autoplay policy,
+    // interrupted by another call). Do not leave a live stream with
+    // no loop behind, and do not leave the promise rejection uncaught.
+    cam.stream.getTracks().forEach((t) => t.stop());
+    cam.stream = null;
+    cam.starting = false;
+    enterSimulationMode('Camera could not start (' + (e && e.name ? e.name : 'playback failed') +
+      '). Simulation mode is running instead — the native iPhone app would use ARKit sceneDepth here.');
+    return;
+  }
+  cam.starting = false;
   cam.running = true;
   cam.mode = 'camera';
   cam.frames = 0; cam.fpsWindowStart = performance.now();
@@ -623,6 +758,10 @@ function stopCamera() {
  *  sim runs) and leaves Start camera enabled — entering sim mode used
  *  to disable it with no way back except a page reload. */
 function enterSimulationMode(note) {
+  // A camera start is already in flight (its button was tapped first):
+  // switching modes mid-start would strand the stream. The start
+  // finishes in a moment and the camera takes over then.
+  if (cam.starting) return;
   if (cam.stream) cam.stream.getTracks().forEach((t) => t.stop());
   cam.stream = null;
   cam.mode = 'sim';
@@ -668,6 +807,20 @@ function cameraLoop(t) {
 }
 
 /* ------------------------- CV core ------------------------- */
+
+/* Scratch buffers for detectBall, reused every frame instead of
+ * allocating 5–6 fresh 57,600-byte arrays per frame (~20 MB/s of
+ * garbage at 60 fps on a phone). prevMasks still stores a COPY of
+ * the combined mask — it must outlive the frame. The flood-fill
+ * stack is reused too (it is drained before every use). */
+const _maskBuf = {
+  bg: new Uint8Array(PROC_W * PROC_H),
+  colour: new Uint8Array(PROC_W * PROC_H),
+  combined: new Uint8Array(PROC_W * PROC_H),
+  mask: new Uint8Array(PROC_W * PROC_H),
+  seen: new Uint8Array(PROC_W * PROC_H),
+  stack: [],
+};
 
 /** Convert an RGB pixel to HSV. Hue in degrees, S/V in 0..1. */
 function rgbToHsv(r, g, b) {
@@ -777,8 +930,8 @@ function detectBall(img, mode) {
     ? (cam._colourLutTarget === cam.ballColor ? cam._colourLut
       : (cam._colourLutTarget = cam.ballColor, cam._colourLut = buildColourLut(cam.ballColor)))
     : null;
-  const bgMask = new Uint8Array(W * H);
-  const colourMask = new Uint8Array(W * H);
+  const bgMask = _maskBuf.bg, colourMask = _maskBuf.colour;
+  bgMask.fill(0); colourMask.fill(0);
   for (let i = 0; i < W * H; i++) {
     const p = i * 4;
     if (cam.bgFrame) {
@@ -797,9 +950,10 @@ function detectBall(img, mode) {
   }
   // Combine per mode. The combined (bg OR colour) mask is what the
   // heatmap history stores, so switching modes keeps a warm history.
-  const combined = new Uint8Array(W * H);
+  // combined and mask are fully written for every pixel by the loops
+  // below before they are read, so they need no fill(0) here.
+  const combined = _maskBuf.combined, mask = _maskBuf.mask;
   for (let i = 0; i < W * H; i++) combined[i] = (bgMask[i] || colourMask[i]) ? 1 : 0;
-  const mask = new Uint8Array(W * H);
   let candCount = 0;
   if (mode === 'motion') {
     for (let i = 0; i < W * H; i++) { mask[i] = bgMask[i]; candCount += bgMask[i]; }
@@ -812,7 +966,7 @@ function detectBall(img, mode) {
     for (let i = 0; i < W * H; i++) { mask[i] = combined[i]; candCount += combined[i]; }
   }
   cam.prevMasks = cam.prevMasks || [];
-  cam.prevMasks.push(combined);
+  cam.prevMasks.push(combined.slice()); // copy: the scratch buffer is reused next frame
   if (cam.prevMasks.length > 2) cam.prevMasks.shift();
   if (candCount < 4) return null;
 
@@ -821,9 +975,9 @@ function detectBall(img, mode) {
   // thousands.
   // Neighbours are guarded by x so a blob on the left edge cannot wrap
   // around to the right edge of the previous row (and vice versa).
-  const seen = new Uint8Array(W * H);
+  const seen = _maskBuf.seen; seen.fill(0);
   let best = null;
-  const stack = [];
+  const stack = _maskBuf.stack; stack.length = 0;
   for (let i = 0; i < W * H; i++) {
     if (!mask[i] || seen[i]) continue;
     // Flood fill one blob.
@@ -864,26 +1018,39 @@ function detectBall(img, mode) {
 /** Step 4: constant-velocity prediction. If the detector misses a frame,
  *  project the last known position forward so the trail doesn't break. */
 function updateTrack(cand, now) {
-  if (!cam.track) cam.track = { x: 0, y: 0, vx: 0, vy: 0, lastSeen: 0, trail: [] };
+  if (!cam.track) cam.track = { x: 0, y: 0, vx: 0, vy: 0, lastSeen: 0, trail: [], sx: 0, sy: 0, lastPredict: 0 };
   const tr = cam.track;
+  if (tr.sx === undefined) { tr.sx = tr.x; tr.sy = tr.y; tr.lastPredict = 0; }
   if (cand) {
+    // A track that went quiet for > 500 ms is dead: the ball is gone
+    // or a new ball is coming. Do not measure speed across the gap,
+    // and do not draw a trail line from where the old ball vanished.
+    if (tr.lastSeen && now - tr.lastSeen > 500) {
+      tr.trail = []; tr.vx = 0; tr.vy = 0; tr.lastSeen = 0; tr.lastPredict = 0;
+    }
     if (tr.lastSeen) {
       const dt = Math.max(1, now - tr.lastSeen);
-      tr.vx = (cand.x - tr.x) / dt;
-      tr.vy = (cand.y - tr.y) / dt;
+      // Velocity from sighting to sighting (sx/sy = last real
+      // sighting), NOT from the predicted position: after a missed
+      // frame the prediction has already moved tr.x forward, so
+      // measuring from tr.x would under-read the speed by the
+      // predicted jump.
+      const vx = (cand.x - tr.sx) / dt;
+      const vy = (cand.y - tr.sy) / dt;
       // Speed from displacement between sightings: px/ms * (3 m across
-      // the frame width) -> m/s -> km/h. This is a real measurement,
-      // unlike the streak-length estimate below, which assumes the
-      // exposure lasts a whole frame (wrong at high fps, where the
-      // exposure is much shorter than the frame interval). A jump that
-      // implies > 250 km/h is a mis-detection, not a ball — ignore it.
-      const dispKmh = Math.hypot(tr.vx, tr.vy) * (3 / PROC_W) * 1000 * 3.6;
-      if (dispKmh <= 250) {
-        cam.lastSpeedKmh = dispKmh;
-        $('cam-speed').textContent = Math.round(dispKmh) + ' km/h';
-      }
+      // the frame width) -> m/s -> km/h. A jump that implies
+      // > 250 km/h is a mis-detection, not a ball — ignore the
+      // sighting entirely, so one bad blob cannot yank the track (or
+      // the speed readout) off course. The next real sighting still
+      // measures from the last good one.
+      const dispKmh = Math.hypot(vx, vy) * (3 / PROC_W) * 1000 * 3.6;
+      if (dispKmh > 250) return tr;
+      tr.vx = vx; tr.vy = vy;
+      cam.lastSpeedKmh = dispKmh;
+      $('cam-speed').textContent = Math.round(dispKmh) + ' km/h';
     }
-    tr.x = cand.x; tr.y = cand.y; tr.lastSeen = now;
+    tr.sx = cand.x; tr.sy = cand.y; tr.lastSeen = now; tr.lastPredict = 0;
+    tr.x = cand.x; tr.y = cand.y;
     tr.trail.push({ x: cand.x, y: cand.y });
     if (tr.trail.length > 24) tr.trail.shift();
     cam.detections += 1;
@@ -897,8 +1064,15 @@ function updateTrack(cand, now) {
       $('cam-speed').textContent = Math.round(kmh) + ' km/h';
     }
   } else if (tr.lastSeen && now - tr.lastSeen < 200) {
-    // Missed frame: predict forward at the last velocity.
-    tr.x += tr.vx * 16; tr.y += tr.vy * 16;
+    // Missed frame: predict forward at the last velocity, by the real
+    // time since the last prediction — not a fixed 16 ms step, which
+    // overshoots 2–4x at 120/240 fps. lastPredict tracks the last
+    // predicted instant so consecutive misses advance by their own
+    // intervals instead of re-advancing the whole gap each frame.
+    const from = tr.lastPredict || tr.lastSeen;
+    const dt = Math.max(0, now - from);
+    tr.x += tr.vx * dt; tr.y += tr.vy * dt;
+    tr.lastPredict = now;
     tr.trail.push({ x: tr.x, y: tr.y });
     if (tr.trail.length > 24) tr.trail.shift();
   }
@@ -933,6 +1107,9 @@ function processVideoFrame() {
 function setDetectorMode(mode) {
   cam.detectorMode = mode;
   cam.yoloMisses = 0;
+  // Stale masks from the old scene (or old mode) would leak into the
+  // heatmap's 3-frame history and fake a detection on the first frames.
+  cam.prevMasks = [];
   const st = $('detector-status');
   if (st) {
     st.textContent = mode === 'yolo'
@@ -941,7 +1118,7 @@ function setDetectorMode(mode) {
             : 'YOLO selected — loading best.onnx…'))
       : 'Detector: ' + mode;
   }
-  if (mode === 'yolo') loadYoloModel();
+  if (mode === 'yolo') loadYoloModel(true); // force: ignore the retry throttle
 }
 
 /** Load best.onnx via ONNX Runtime Web (CDN script in index.html).
@@ -950,8 +1127,15 @@ function setDetectorMode(mode) {
  *  Requires internet for the ort.min.js CDN on first load; the model
  *  itself is local. If anything fails, yolo.error is set and the
  *  camera keeps running on colour — never a fake YOLO detection. */
-async function loadYoloModel() {
+async function loadYoloModel(force) {
   if (yolo.loaded || yolo.loading) return;
+  // A failed load used to be retried on EVERY frame (processVideoFrame
+  // calls this whenever the model is not loaded) — a 12 MB fetch
+  // 60x/second. Retry at most once per 5 s; picking YOLO in the
+  // detector select forces an immediate retry.
+  const nowMs = performance.now();
+  if (!force && yolo.error && nowMs - yolo.lastAttemptMs < 5000) return;
+  yolo.lastAttemptMs = nowMs;
   if (typeof ort === 'undefined') {
     yolo.error = 'onnxruntime-web not loaded (CDN script missing / offline)';
     setDetectorStatus();
@@ -996,6 +1180,7 @@ async function runYoloOnFrame(img) {
     const tensor = out[yolo.session.outputNames[0]];
     const cand = yoloCandidateFromOutput(tensor.data, tensor.dims);
     yolo.lastMs = performance.now() - t0;
+    yolo.consecErrors = 0; // the inference ran; a miss is not an error
     if (cand) {
       cam.yoloMisses = 0;
       yolo.lastConf = cand.conf;
@@ -1013,6 +1198,13 @@ async function runYoloOnFrame(img) {
     }
   } catch (e) {
     yolo.error = String((e && e.message) || e);
+    yolo.consecErrors = (yolo.consecErrors || 0) + 1;
+    if (yolo.consecErrors >= 3) {
+      // Three bad inferences in a row: the session is broken, not the
+      // frame. Drop it so the next frame reloads the model (throttled,
+      // see loadYoloModel) instead of erroring on every frame.
+      yolo.session = null; yolo.loaded = false; yolo.consecErrors = 0;
+    }
     setDetectorStatus('YOLO error: ' + yolo.error + ' — falling back to colour');
     const cand = detectBall(img);
     const tr = updateTrack(cand, performance.now());
@@ -1158,6 +1350,13 @@ function measureBlobRadius(img, cx, cy) {
 
 const simBall = { x: -50, y: 180, vx: 0, active: false, speedKmh: 90 };
 
+/* Speed-lab timers: a new throw cancels the previous throw's interval
+ * (and a new burst cancels the previous burst), so overlapping throws
+ * no longer fight over the same canvas and stat elements — the burst
+ * button used to fire 10 throws 900 ms apart while each throw lasts
+ * up to ~3 s, and whichever finished last won the display. */
+const speedLab = { throwTimer: null, burstTimer: null };
+
 function simulateFrame(t) {
   const ctx = trackCtx;
   ctx.clearRect(0, 0, trackCanvas.width, trackCanvas.height);
@@ -1236,9 +1435,17 @@ const FIELD_PRESETS = {
 };
 
 function applyPreset(name) {
-  field.fielders = FIELD_PRESETS[name].map(([x, y, role]) => ({ x, y, role }));
+  // An unknown preset name (e.g. a stale saved select value) used to
+  // throw on undefined.map and leave the field blank.
+  const preset = FIELD_PRESETS[name] || FIELD_PRESETS.standard;
+  field.fielders = preset.map(([x, y, role]) => ({ x, y, role }));
   drawField();
 }
+
+/** Boundary radius in field-canvas px, from the boundary size setting.
+ *  One definition shared by the drawing, the auto-scorer and the
+ *  camera-to-field distance mapping, so they cannot drift apart. */
+function fieldBoundaryPx() { return 150 + field.boundaryM * 1.6; }
 
 function drawField() {
   const cv = $('field-canvas');
@@ -1246,7 +1453,7 @@ function drawField() {
   const W = cv.width, H = cv.height, cx = W / 2, cy = H / 2;
   ctx.clearRect(0, 0, W, H);
   // Oval ground; radius scales with the boundary size setting.
-  const rx = 150 + field.boundaryM * 1.6, ry = 110 + field.boundaryM * 1.3;
+  const rx = fieldBoundaryPx(), ry = 110 + field.boundaryM * 1.3;
   ctx.fillStyle = '#a5d6a7';
   ctx.beginPath(); ctx.ellipse(cx, cy, Math.min(rx, W / 2 - 6), Math.min(ry, H / 2 - 6), 0, 0, Math.PI * 2); ctx.fill();
   ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
@@ -1271,7 +1478,7 @@ function drawField() {
  *  Rules: in the air over the boundary = 6; bounced then over = 4;
  *  lands in a gap = 2–3; straight to a fielder = 0–1. */
 function autoScoreFromLanding(angleDeg, distance, bounced) {
-  const boundaryPx = 150 + field.boundaryM * 1.6;
+  const boundaryPx = fieldBoundaryPx();
   const boundaryFrac = distance / boundaryPx;
   if (boundaryFrac >= 1) return bounced ? 4 : 6;
   // Nearest fielder distance (in canvas px).
@@ -1284,7 +1491,14 @@ function autoScoreFromLanding(angleDeg, distance, bounced) {
     const fx = field.handedness === 'left' ? 640 - f.x : f.x;
     nearest = Math.min(nearest, Math.hypot(fx - lx, f.y - ly));
   }
-  if (nearest < 45) return Math.random() < 0.7 ? 0 : 1; // straight to a fielder
+  // Straight to a fielder: deterministic by how close the fielder
+  // is. Right on the ball (< 25 px, about a fielder's diameter plus
+  // the ball) the fielder gathers it for no run; a fielder who has
+  // to move (25–45 px) concedes a single. (Was Math.random() < 0.7
+  // ? 0 : 1 — the same landing could suggest 0 one tap and 1 the
+  // next, and no phone test could ever reproduce it.)
+  if (nearest < 25) return 0;
+  if (nearest < 45) return 1;
   return boundaryFrac > 0.75 ? 3 : 2;                    // gap
 }
 
@@ -1295,7 +1509,13 @@ function suggestAutoScore() {
   const first = tr.trail[0], last = tr.trail[tr.trail.length - 1];
   const dx = last.x - first.x, dy = last.y - first.y;
   const angleDeg = (Math.atan2(-dy, dx) * 180 / Math.PI + 360) % 360;
-  const distance = Math.hypot(dx, dy) * 1.2;
+  // Trail displacement is in camera-frame px (320x180); the field is
+  // drawn in field-canvas px with the boundary at fieldBoundaryPx().
+  // Map by fraction of the frame diagonal, so a ball tracked across
+  // the whole frame lands just over the boundary. The old magic
+  // "* 1.2" mixed the two coordinate systems and had no such anchor.
+  const frameDiag = Math.hypot(PROC_W, PROC_H);
+  const distance = (Math.hypot(dx, dy) / frameDiag) * fieldBoundaryPx() * 1.1;
   const bounced = tr.trail.some((p, i) => i > 0 && Math.abs(p.y - tr.trail[i - 1].y) < 0.5);
   const runs = autoScoreFromLanding(angleDeg, distance, bounced);
   $('auto-suggest-text').textContent = runs + ' runs (' + Math.round(angleDeg) + '°, ' + (bounced ? 'bounced' : 'in the air') + ')';
@@ -1344,6 +1564,7 @@ function renderFramesTable() {
 
 /** One speed-lab throw: animate + measure what the tracker caught. */
 function runSpeedThrow(kmh) {
+  if (speedLab.throwTimer != null) clearInterval(speedLab.throwTimer);
   const fps = cam.fps || 60;
   const frames = framesCaught(kmh, fps);
   const verdict = speedVerdict(kmh, fps);
@@ -1357,7 +1578,7 @@ function runSpeedThrow(kmh) {
   const stepPx = cv.width / Math.max(1, Math.round(frames));
   let x = 0, detections = 0;
   const trail = [];
-  const timer = setInterval(() => {
+  speedLab.throwTimer = setInterval(() => {
     x += stepPx;
     trail.push(x);
     // The detector "catches" a frame when the ball is a clean blob; at
@@ -1372,7 +1593,7 @@ function runSpeedThrow(kmh) {
     ctx.beginPath(); ctx.arc(x, 180, 8, 0, Math.PI * 2);
     ctx.fillStyle = caught ? '#fff' : '#ff5722'; ctx.fill();
     if (x >= cv.width) {
-      clearInterval(timer);
+      clearInterval(speedLab.throwTimer); speedLab.throwTimer = null;
       $('speed-peak').textContent = kmh + ' km/h (' + verdict + ')';
       $('speed-detections').textContent = detections + ' of ' + Math.round(frames) + ' frames';
       $('speed-frames').textContent = frames.toFixed(1) + ' frames in view @ ' + fps + ' fps';
@@ -1450,7 +1671,10 @@ function bindUI() {
   $('field-preset').addEventListener('change', (e) => applyPreset(e.target.value));
   $('handedness').addEventListener('change', (e) => { field.handedness = e.target.value; drawField(); });
   $('boundary-size').addEventListener('input', (e) => {
-    field.boundaryM = parseInt(e.target.value, 10) || 65;
+    // Clamp to the input's own min/max (40–90 m in index.html): a
+    // typed value outside it used to pass straight through to the
+    // drawing and the auto-scorer.
+    field.boundaryM = Math.max(40, Math.min(90, parseInt(e.target.value, 10) || 65));
     drawField();
   });
   $('btn-reset-field').addEventListener('click', () => applyPreset($('field-preset').value));
@@ -1478,16 +1702,22 @@ function bindUI() {
     drawField();
   });
   fieldCv.addEventListener('pointerup', () => { field.dragging = null; });
+  // A pointerup outside the canvas never reaches it, which used to
+  // leave a fielder stuck to the pointer on the next move over the
+  // canvas. pointerleave / pointercancel clear the drag instead.
+  fieldCv.addEventListener('pointerleave', () => { field.dragging = null; });
+  fieldCv.addEventListener('pointercancel', () => { field.dragging = null; });
 
   // Speed lab.
   const speedInput = $('speed-input');
   speedInput.addEventListener('input', () => { $('speed-value').textContent = speedInput.value + ' km/h'; });
   $('btn-throw').addEventListener('click', () => runSpeedThrow(parseInt(speedInput.value, 10)));
   $('btn-throw-burst').addEventListener('click', () => {
+    if (speedLab.burstTimer != null) clearInterval(speedLab.burstTimer);
     let n = 0;
     const speeds = [60, 75, 90, 105, 120, 130, 140, 150, 160, 100];
-    const timer = setInterval(() => {
-      if (n >= speeds.length) { clearInterval(timer); return; }
+    speedLab.burstTimer = setInterval(() => {
+      if (n >= speeds.length) { clearInterval(speedLab.burstTimer); speedLab.burstTimer = null; return; }
       runSpeedThrow(speeds[n]);
       n += 1;
     }, 900);

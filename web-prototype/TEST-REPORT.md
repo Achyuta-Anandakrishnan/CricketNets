@@ -643,3 +643,204 @@ Top-level `index.html` / `styles.css` re-synced identical to `web/`
 - Nothing in this pass changes detector/scoring behaviour, so the
   Dec 25 phone-only list (live camera, real nets, A/B at 60/90/120,
   small ball) is unchanged.
+
+## Backend pass — Dec 27, 2026 (local only — NOT pushed, NOT deployed)
+
+Scope: `web/app.js` only (the backend here — scoring engine, detector
+pipeline, state/persistence) + the top-level `app.js` re-sync. The UI
+pass (commit ae76b443) touched only styles.css + index.html; app.js
+was untouched by it. No index.html / styles.css changes in this pass,
+no iOS files, no models/. Harness: new `harness-backend-dec27.js`
+(113 checks, async — startCamera + YOLO load are promises); the Dec 25
+harness still runs as the regression suite (88 checks).
+
+### 26. Node harness — 113 checks, 0 failures after fixes
+
+Before fixes (first run of the new harness): 104 pass / 9 fail. Of
+the 9, 1 was a real bug (E3, see §27.3) and 8 were harness errors
+(dataset stores a raw number in the stub, one load tries 2 model
+paths, stub canvas height 360 vs the real 480, scorecard re-renders
+on tab switch not on rename). All fixed in the harness except E3,
+which was fixed in app.js. After fixes: **113/113**. Dec 25 harness:
+**88/88** (unchanged).
+
+### 27. Bugs found and fixed in web/app.js
+
+Severity: H = wrong score/behaviour in a real flow, M = real flow
+breaks or misleads, L = edge case / polish.
+
+1. **[H] Scorecard Extras undercounted wide + byes.** Wide + 2 byes
+   showed Extras: 1 (the penalty) instead of 3 (penalty + 2 byes).
+   Fix: extras = team runs minus bat runs per extra ball, via a new
+   shared `batRunsOf()` helper now used by recordBall, the replay
+   path and the scorecard, so the three can never disagree. 4 off a
+   no-ball still counts 1 extra (the penalty — the 4 are bat runs).
+2. **[H] `loadMatch()` trusted saved aggregates.** Runs, wickets,
+   overs, wagon and batters were copied straight from the save, so a
+   hand-edited save (runs 99, 3 balls) showed a wrong score. Fix:
+   per-entry validation of balls/batters/currentOverBalls/overs/
+   wagon/redo/prevBalls (new `isBallEntry`/`isBatterEntry`; unknown
+   extra values and non-integer runs reject the whole save), then the
+   innings is REBUILT by replaying its balls — aggregates are
+   re-derived, so inconsistent saves heal instead of lying. A save
+   that is already over in innings 1 (10 wkts / 60 balls) is
+   recovered by ending the innings on load instead of allowing an
+   11th over; an innings-2 save whose target is already chased but
+   finished=false is marked finished. Innings 2 without a
+   first-innings score or target is rejected (resultText would crash
+   on a null score).
+3. **[H] Redo across the innings boundary was impossible — and the
+   boundary undo threw the ball away.** `undoLastBall` cleared the
+   redo stack when stepping back across the boundary. Fix: the
+   undone ball is pushed onto the redo stack with an `endedInnings`
+   flag (the flag rides on the entry, so it survives a reload —
+   the redo stack is persisted); `redoLastBall` replays it and
+   re-ends innings 1, including a manual End innings, which no
+   automatic condition would re-trigger. `endInnings()` clears the
+   redo stack, so redo stashes any innings-2 balls undone before
+   the boundary undo and restores them once innings 2 is back —
+   the full sequence (undo 3 inn-2 balls, undo across, redo ×4)
+   replays all 4 balls in order.
+4. **[H] Cross-innings undo was lost on reload (the Dec 25 open
+   item).** `_prevBalls` lived only in memory. Fix: saved as
+   `prevBalls` in `saveMatch` (same v2 key, additive field — old
+   v2 saves load fine with prevBalls null) and restored in
+   `loadMatch` (validated per entry). Undo after a reload now steps
+   back to innings 1, 59 runs, wagon intact.
+5. **[M] `autoScoreFromLanding` used `Math.random()` for the
+   fielder-catch outcome (the Dec 25 open item).** The same landing
+   could suggest 0 one tap and 1 the next, and no phone test could
+   reproduce it. Fix: deterministic by fielder distance — < 25 px
+   (fielder right on the ball) = 0, 25–45 px (fielder has to move)
+   = 1. Verified identical over 20 calls.
+6. **[M] `suggestAutoScore` mixed coordinate systems.** Trail
+   displacement in camera-frame px (320×180) was multiplied by a
+   magic 1.2 and compared against the field-canvas boundary (~254
+   px). Fix: distance = fraction of the frame diagonal ×
+   `fieldBoundaryPx()` × 1.1, so a ball tracked across the whole
+   frame lands just over the boundary. New shared `fieldBoundaryPx()`
+   (150 + boundaryM × 1.6) is now used by the drawing, the
+   auto-scorer and this mapping, so they cannot drift apart.
+7. **[M] Tracker speed was measured from the predicted position.**
+   After a missed frame the prediction had already moved `tr.x`
+   forward, so the next sighting under-read speed by the predicted
+   jump. Fix: velocity is sighting-to-sighting (new `sx`/`sy` =
+   last real sighting). A > 250 km/h jump is now a mis-detection
+   and the sighting is ignored entirely (old code updated the
+   velocity first, so one bad blob yanked the track off course).
+   Prediction now advances by the real time since the last
+   prediction (`lastPredict`), not a fixed 16 ms step — the old
+   step overshot 2–4x at 120/240 fps. A track quiet for > 500 ms
+   resets (no speed measured across the gap, no trail line from
+   where the old ball vanished).
+8. **[M] YOLO model load was retried on every frame.** When the
+   model was not loaded, `processVideoFrame` called
+   `loadYoloModel()` 60×/s — a 12 MB fetch per frame after a
+   failure. Fix: retry at most once per 5 s (throttle via
+   `yolo.lastAttemptMs`); picking YOLO in the detector select
+   forces an immediate retry. Also: 3 consecutive inference
+   errors now drop the session (it reloads once, throttled)
+   instead of erroring on every frame.
+9. **[M] Double-tapping Start camera opened two streams + two rAF
+   loops.** The button stayed enabled until the first
+   `getUserMedia` resolved. Fix: `cam.starting` guard + button
+   disabled at entry; `video.play()` is now in try/catch (it can
+   reject after a granted stream — the old code left an uncaught
+   rejection and a live stream with no loop). `enterSimulationMode`
+   during a start is ignored instead of stranding the stream.
+10. **[M] Speed-lab burst throws overlapped.** 10 throws 900 ms
+    apart while each throw lasts up to ~3 s fought over the same
+    canvas and stat elements. Fix: a new throw cancels the
+    previous throw's interval, a new burst cancels the previous
+    burst (`speedLab.throwTimer` / `burstTimer`).
+11. **[M] `detectBall` allocated 5–6 fresh 57,600-byte arrays per
+    frame (~20 MB/s of garbage at 60 fps on a phone).** Fix:
+    module-level scratch buffers (`_maskBuf`) reused every frame;
+    `prevMasks` stores a copy of the combined mask so the heatmap
+    history outlives the frame. Same detection results (colour /
+    motion / heatmap / edge-disc checks all pass unchanged).
+12. **[L] Team names / ball labels were interpolated into innerHTML
+    unescaped.** A team name like `<img onerror=...>` persists in
+    localStorage and would render as markup in the scorecard and
+    over log. Fix: `escapeHtml()` on team names (scorecard) and
+    ball labels (over log). Self-XSS only, but free to fix.
+13. **[L] Heatmap history leaked across mode switches.** `prevMasks`
+    survived `setDetectorMode`, so switching to heatmap could fake
+    a detection from the old scene's masks. Fix: cleared on mode
+    switch.
+14. **[L] Field drag could stick.** A pointerup outside the canvas
+    never reached it, leaving a fielder glued to the pointer on
+    the next move over the canvas. Fix: `pointerleave` /
+    `pointercancel` clear the drag.
+15. **[L] `applyPreset` threw on an unknown preset name**
+    (undefined.map, blank field). Fix: falls back to standard.
+16. **[L] Boundary input was unclamped in JS.** A typed value
+    outside the input's 40–90 m min/max passed straight through
+    to the drawing and auto-scorer. Fix: clamped 40–90 in the
+    handler.
+
+### 28. Detector timing after fixes (Node, this VM — not phone speed)
+
+Colour `detectBall`, 200 runs, red ball, colour calibrated: **2.48
+ms/frame on one run, 4.12 ms/frame on a second run of the same code**
+— the spread is VM noise, not a regression (Dec 25 measured 1.92).
+The scratch buffers remove allocation churn, which matters more on
+a phone than in this Node timing; no phone measurement exists yet.
+Harness bound is a generous < 10 ms/frame.
+
+### 29. Deliberately left alone
+
+- `Math.random()` remains in three places, all deliberate: the
+  sim-ball's random y position, the speed lab's per-frame catch
+  probability (a Monte-Carlo demo — determinism would
+  misrepresent it), and the manual scoring pad's random wagon
+  angle (a tap has no measured angle; the camera path supplies a
+  real one). Only the auto-score randomness was a bug, and it is
+  gone (§27.5).
+- No-ball + 1/2/3 runs taken (batters run off a no-ball without a
+  boundary) has no pad button — the engine supports it via
+  `batRuns`, the pad does not. Adding it needs new buttons
+  (index.html), out of scope for this app.js-only pass; flag for
+  the next UI pass if wanted.
+- Run-outs with runs, and wickets on wides/no-balls, are not
+  modelled — the pad has no such buttons and the engine's wicket
+  path assumes 0 runs. Same flag as above.
+- `detectBall` hybrid is still colour + motion only (same as
+  colour today) — the label already says so after Dec 25; no
+  behaviour change made.
+- Field setup (fielder positions, preset, boundary size,
+  handedness) is still not persisted across reloads — only the
+  match is. Same as before; a separate decision.
+- `bgFrame` is kept across camera restarts (user re-captures the
+  empty net if the light changed) — unchanged.
+- The bounce heuristic in `suggestAutoScore` (a trail step with
+  < 0.5 px vertical change = bounced) is still a heuristic; the
+  camera looks down the net, so there is no clean bounce signal
+  in 2D. Left as is, labelled approximate.
+
+### 30. Still needs a phone to verify
+
+- Everything in Dec 25 §21 (live camera, real nets footage, Xcode
+  ⌘B, Neural Engine timing, LiDAR, calibration in real light,
+  real A/B at 60/90/120 km/h, white vs red ball, small/distant
+  ball) — unchanged, none of it testable here.
+- The new deterministic auto-score (0 vs 1 at a fielder) and the
+  recalibrated trail-to-field distance want a real throw in the
+  nets: does a ball stopped by a fielder suggest 0, and does a
+  full-frame tracked ball suggest a boundary?
+- The YOLO 5 s retry throttle and the 3-error session drop only
+  matter when the model fails to load or inference errors — hard
+  to trigger on a good connection; on a flaky one, confirm the
+  page keeps scoring on colour instead of stalling.
+- Tracker prediction at 120/240 fps (real-dt fix) and the
+  teleport ignore need fast real balls, not the sim.
+- Cross-innings undo/redo after reload wants a real two-innings
+  match played on the phone, saved, reloaded, undone.
+
+### 31. Files changed (Dec 27, local only — NOT pushed, NOT deployed)
+
+- `web/app.js` (1505 → 1735 lines) + top-level `app.js` re-synced
+  (identical copies, verified by diff).
+- `harness-backend-dec27.js` added at repo root (113 checks).
+- `web/index.html`, `web/styles.css`, top-level copies of those,
+  `ios/`, `models/`: unchanged.
