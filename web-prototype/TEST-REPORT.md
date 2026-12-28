@@ -950,3 +950,39 @@ targets from the UI pass).
 - `web/index.html` + top-level `index.html` re-synced (7 buttons).
 - `harness-scoring-dec28.js` added at repo root (87 checks).
 - `TEST-REPORT.md` (this entry).
+
+## Dec 28 — Run out off a wide (3 buttons)
+
+Closes the last flagged scoring-pad gap. Three buttons in the extras
+grid: Wide RO (0/1/2) — `btn-wide-ro-0/1/2`, labels `0wro`/`1wro`/`2wro`.
+Semantics: team runs = 1 wide penalty + N byes; NO bat runs, no ball
+faced, not a legal ball; wicket falls, howOut 'run out'; odd N means
+the batters crossed, so the new batter comes in at the non-striker's
+end (same rule as plain run outs).
+
+No engine change was needed: the buttons call recordBall with
+`extra: 'wide', wicket: true, howOut: 'run out', batRuns: 0` and the
+existing wide + run-out handling does the rest. The `batRuns: 0`
+override is load-bearing — without it the batRunsOf fallback
+(runs - penalty) would credit the N byes as bat runs. The stored
+override also makes replay correct (batRunsOf returns the stored 0),
+and isBallEntry already accepts the entry shape, so undo/redo/reload
+carry howOut and batRuns through unchanged. The match-end guard in
+recordBall covers the new buttons automatically.
+
+Checks: harness-scoring-dec28.js grew 87 → 145 checks (58 new, §H–K:
+per-button runs/extras/striker runs-balls/legal count/label/stored
+batRuns + batRunsOf, end-swap for odd/even byes, undo/redo, mixed-over
+totals from entries, match-end guard, save/reload/redo persistence of
+howOut + batRuns). Regression: harness-dec25.js 88/88,
+harness-backend-dec27.js 113/113. Total 346 checks green.
+
+Files changed (Dec 28, local only — NOT pushed, NOT deployed):
+- `web/index.html` + top-level `index.html` re-synced (3 buttons).
+- `web/app.js` + top-level `app.js` re-synced (3 bindUI lines only).
+- `harness-scoring-dec28.js` (87 → 145 checks).
+- `TEST-REPORT.md` (this entry).
+
+Still phone-only: the three buttons at 390px with real thumbs, the
+18-button extras grid not feeling crowded, labels (`0wro`/`1wro`/`2wro`)
+reading clearly in the over log, a live wide run out called mid-match.

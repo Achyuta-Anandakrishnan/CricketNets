@@ -1667,6 +1667,15 @@ function bindUI() {
   // runs, no ball faced), and the wicket falls. Reuses the existing
   // wide handling — a wide never credits bat runs or a ball faced.
   $('btn-wide-stumped').addEventListener('click', () => recordBall({ runs: 1, label: 'Wwd', legal: false, extra: 'wide', wicket: true, howOut: 'stumped' }));
+  // Run out off a wide: 1 penalty + N byes, none to the batter.
+  // The batRuns: 0 override is load-bearing: without it the
+  // batRunsOf fallback (runs - penalty) would credit the N byes as
+  // bat runs. No ball faced, not a legal ball. Wicket falls; odd N
+  // means the batters crossed, so the new batter comes in at the
+  // non-striker's end (handled in recordBall, same as plain run outs).
+  $('btn-wide-ro-0').addEventListener('click', () => recordBall({ runs: 1, label: '0wro', legal: false, extra: 'wide', wicket: true, howOut: 'run out', batRuns: 0 }));
+  $('btn-wide-ro-1').addEventListener('click', () => recordBall({ runs: 2, label: '1wro', legal: false, extra: 'wide', wicket: true, howOut: 'run out', batRuns: 0 }));
+  $('btn-wide-ro-2').addEventListener('click', () => recordBall({ runs: 3, label: '2wro', legal: false, extra: 'wide', wicket: true, howOut: 'run out', batRuns: 0 }));
   $('btn-undo').addEventListener('click', undoLastBall);
   const redoBtn = $('btn-redo');
   if (redoBtn) redoBtn.addEventListener('click', redoLastBall);

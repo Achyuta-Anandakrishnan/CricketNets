@@ -250,5 +250,105 @@ function scorecardExtras(c) {
   eq('G2 undo plain wicket -> 0/0', M(c).runs === 0 && M(c).wkts === 0, true);
 }
 
+// ---------- H. Run out off a wide ----------
+// 1 penalty + N byes, none to the batter (batRuns: 0 — the batRunsOf
+// fallback would credit runs - 1 = N as bat runs without the override).
+// No ball faced, not a legal ball. Wicket falls, howOut 'run out'.
+{
+  const c = freshContext();
+  click(c, 'btn-wide-ro-0');
+  eq('H1 wro-0 runs 1', M(c).runs, 1);
+  eq('H1 wro-0 extras 1', scorecardExtras(c), 1);
+  eq('H1 wro-0 wkts 1', M(c).wkts, 1);
+  eq('H1 wro-0 howOut run out', M(c).batters[0].howOut, 'run out');
+  eq('H1 wro-0 batter runs 0', M(c).batters[0].runs, 0);
+  eq('H1 wro-0 batter balls 0 (wide not faced)', M(c).batters[0].balls, 0);
+  eq('H1 wro-0 not a legal ball', M(c).legalBalls, 0);
+  eq('H1 wro-0 label', M(c).balls[0].label, '0wro');
+  eq('H1 wro-0 batRuns override stored 0', M(c).balls[0].batRuns, 0);
+  eq('H1 wro-0 batRunsOf 0, not the byes', run(c, 'batRunsOf(match.balls[0])'), 0);
+  eq('H1 wro-0 new batter on strike (0 byes)', run(c, 'striker().name'), 'Batter 3');
+  click(c, 'btn-wide-ro-1');
+  eq('H2 wro-1 runs 3', M(c).runs, 3);
+  eq('H2 wro-1 extras 3', scorecardExtras(c), 3);
+  eq('H2 wro-1 wkts 2', M(c).wkts, 2);
+  eq('H2 wro-1 dismissed batter (Batter 3) runs 0', M(c).batters[2].runs, 0);
+  eq('H2 wro-1 dismissed batter balls 0', M(c).batters[2].balls, 0);
+  eq('H2 wro-1 howOut run out', M(c).batters[2].howOut, 'run out');
+  eq('H2 wro-1 odd bye: not-out batter on strike', run(c, 'striker().name'), 'Batter 2');
+  eq('H2 wro-1 odd bye: new batter non-striker', run(c, 'nonStriker().name'), 'Batter 4');
+  eq('H2 wro-1 batRuns override stored 0', M(c).balls[1].batRuns, 0);
+  click(c, 'btn-wide-ro-2');
+  eq('H3 wro-2 runs 6', M(c).runs, 6);
+  eq('H3 wro-2 extras 6', scorecardExtras(c), 6);
+  eq('H3 wro-2 wkts 3', M(c).wkts, 3);
+  eq('H3 wro-2 even byes: new batter on strike', run(c, 'striker().name'), 'Batter 5');
+  eq('H3 wro-2 dismissed batter (Batter 2) runs 0', M(c).batters[1].runs, 0);
+  eq('H3 wro-2 dismissed batter balls 0', M(c).batters[1].balls, 0);
+  eq('H3 wro-2 label', M(c).balls[2].label, '2wro');
+  eq('H3 wro-2 0 legal balls', M(c).legalBalls, 0);
+  check('H3 scorecard shows run out', c.__els['scorecard-body'].innerHTML.includes('run out'));
+  run(c, 'undoLastBall();');
+  eq('H4 undo wro-2 -> 3/2', M(c).runs === 3 && M(c).wkts === 2, true);
+  eq('H4 undo wro-2 striker back to Batter 2', run(c, 'striker().name'), 'Batter 2');
+  run(c, 'redoLastBall();');
+  eq('H5 redo wro-2 -> 6/3', M(c).runs === 6 && M(c).wkts === 3, true);
+  eq('H5 redo wro-2 striker Batter 5', run(c, 'striker().name'), 'Batter 5');
+  eq('H5 redo wro-2 howOut restored', M(c).batters[1].howOut, 'run out');
+  eq('H5 redo wro-2 batRuns still 0', M(c).balls[2].batRuns, 0);
+}
+
+// ---------- I. Mixed over with wide run outs: totals from entries ----------
+// wro-0 (1) + wro-1 (2) + 4 + 5 dots = 7 runs, 6 legal balls, over completes.
+{
+  const c = freshContext();
+  click(c, 'btn-wide-ro-0');
+  click(c, 'btn-wide-ro-1');
+  run(c, `recordBall({runs:4,label:'4',wagonAngle:90});`);
+  run(c, `recordBall({runs:0,label:'0'}); recordBall({runs:0,label:'0'}); recordBall({runs:0,label:'0'}); recordBall({runs:0,label:'0'}); recordBall({runs:0,label:'0'});`);
+  eq('I1 mixed over completed', M(c).overs.length, 1);
+  eq('I1 mixed over total 7', M(c).overs[0].runs, 7);
+  eq('I1 mixed over labels', M(c).overs[0].balls.map((b) => b.label).join(' '), '0wro 1wro 4 0 0 0 0 0');
+  eq('I1 mixed over extras 3 (wide penalties + byes)', scorecardExtras(c), 3);
+  eq('I1 mixed over 6 legal balls', M(c).legalBalls, 6);
+  eq('I1 mixed over 2 wkts', M(c).wkts, 2);
+}
+
+// ---------- J. Match-end guard covers the wide run-out buttons ----------
+{
+  const c = freshContext();
+  run(c, 'endInnings();');
+  run(c, 'for (let i=0;i<10;i++) recordBall({runs:0,label:\'W\',wicket:true});');
+  eq('J setup finished', M(c).finished, true);
+  click(c, 'btn-wide-ro-0'); click(c, 'btn-wide-ro-1'); click(c, 'btn-wide-ro-2');
+  eq('J guard: runs still 0', M(c).runs, 0);
+  eq('J guard: wkts still 10', M(c).wkts, 10);
+  eq('J guard: no balls added', M(c).balls.length, 10);
+}
+
+// ---------- K. Wide run-out howOut + batRuns survive save / reload / redo ----------
+{
+  const c = freshContext();
+  click(c, 'btn-wide-ro-1');
+  click(c, 'btn-wide-ro-2');
+  const c2 = freshContext({ keepStorage: true });
+  eq('K1 reload runs 5', M(c2).runs, 5);
+  eq('K1 reload wkts 2', M(c2).wkts, 2);
+  eq('K1 reload howOut run out (Batter 1)', M(c2).batters[0].howOut, 'run out');
+  eq('K1 reload howOut run out (Batter 2)', M(c2).batters[1].howOut, 'run out');
+  eq('K1 reload batRuns 0 on both', M(c2).balls[0].batRuns === 0 && M(c2).balls[1].batRuns === 0, true);
+  eq('K1 reload extras 5', scorecardExtras(c2), 5);
+  eq('K1 reload dismissed batters 0 runs', M(c2).batters[0].runs === 0 && M(c2).batters[1].runs === 0, true);
+  eq('K1 reload dismissed batters 0 balls', M(c2).batters[0].balls === 0 && M(c2).batters[1].balls === 0, true);
+  run(c2, 'undoLastBall();');
+  eq('K2 undo wro-2 after reload -> 2/1', M(c2).runs === 2 && M(c2).wkts === 1, true);
+  const c3 = freshContext({ keepStorage: true });
+  eq('K2 reload keeps undone state', M(c3).runs === 2 && M(c3).wkts === 1, true);
+  run(c3, 'redoLastBall();');
+  eq('K2 redo after reload -> 5/2', M(c3).runs === 5 && M(c3).wkts === 2, true);
+  eq('K2 redo howOut run out restored', M(c3).batters[1].howOut, 'run out');
+  eq('K2 redo batRuns still 0', M(c3).balls[1].batRuns, 0);
+}
+
 console.log('\nSCORING HARNESS: ' + pass + ' passed, ' + fail + ' failed');
 if (fail) { console.log('Failures:'); failures.forEach((f) => console.log(' - ' + f)); process.exit(1); }
