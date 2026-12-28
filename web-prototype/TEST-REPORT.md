@@ -844,3 +844,15 @@ Harness bound is a generous < 10 ms/frame.
 - `harness-backend-dec27.js` added at repo root (113 checks).
 - `web/index.html`, `web/styles.css`, top-level copies of those,
   `ios/`, `models/`: unchanged.
+
+## Dec 28 — iOS motion-mode fix (one line, Dec 25 audit item)
+
+`ios/DetectorToggle.swift` `detect()` now sets `motion.isEnabled =
+settings.motionMaskEnabled`, and forces it true when the chosen mode is
+`.motionMask` (including auto choosing it). Before this, `isEnabled` was
+never set to true, so `MotionMaskerIntegration.motionRegion()` returned
+nil on every frame and motion mode silently fell back to colour — the
+white-ball mode never ran on iOS. No compile check possible here (no
+swiftc/Xcode on the VM); first check is ⌘B in Xcode on Mac, then pick
+Motion mask on device with a white ball and confirm detections come
+from the motion source, not colour fallback.

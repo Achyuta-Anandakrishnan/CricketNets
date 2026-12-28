@@ -240,6 +240,11 @@ final class DetectorRouter {
         // MotionMasker needs the sample buffer, not just the pixels.
         motion.updateSettings(contrast: settings.motionContrast,
                               brightness: settings.motionBrightness)
+        // Motion mode was dead: isEnabled was never set to true, so
+        // motionHit() bailed on every frame and fell back to colour.
+        // Enable it whenever the user picked it (or auto picked it).
+        // (chosen is resolved just below; set it again there if needed.)
+        motion.isEnabled = settings.motionMaskEnabled
 
         let mode = settings.mode
         let chosen: DetectorMode
@@ -250,6 +255,10 @@ final class DetectorRouter {
         default:
             chosen = mode
         }
+        // The chosen mode wins over the settings toggle: picking Motion
+        // mask (or auto choosing it) must enable the masker even if the
+        // toggle was left off.
+        if chosen == .motionMask { motion.isEnabled = true }
 
         let result: DetectorResult?
         switch chosen {
