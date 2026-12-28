@@ -64,7 +64,9 @@ function runRate() {
 }
 
 /** Record one delivery. `opts`: { runs, label, legal=true, wicket=false,
- *  extra=null ('wide'|'noball'), wagonAngle=null } */
+ *  extra=null ('wide'|'noball'), wagonAngle=null, batRuns=null,
+ *  howOut='out' } — howOut is the dismissal type shown on the
+ *  scorecard ('out' for a plain wicket, 'run out', 'stumped'). */
 function recordBall(opts) {
   // (a) No scoring after the match ends: once innings 2 is finished
   // (target chased, all out, or overs done — or "End innings" was tapped
@@ -81,6 +83,9 @@ function recordBall(opts) {
     over: overNo, ballInOver,
     wicket: !!opts.wicket, extra: opts.extra || null,
     wagonAngle: opts.wagonAngle != null ? opts.wagonAngle : null,
+    // Dismissal type, so undo/redo/reload restore 'run out' /
+    // 'stumped' on the scorecard instead of a generic 'out'.
+    howOut: opts.howOut || 'out',
     // batRuns is stored so undo/redo replay credits the striker exactly.
     // It differs from runs - penalty only for wides with byes (byes are
     // not bat runs) — see the Wide + byes buttons. When absent (old
@@ -104,11 +109,16 @@ function recordBall(opts) {
   if (opts.wicket) {
     match.wkts += 1;
     striker().out = true;
-    striker().howOut = 'out';
+    striker().howOut = opts.howOut || 'out';
     if (match.wkts < MAX_WICKETS) {
       match.batters.push({ name: 'Batter ' + match.nextBatterNo, runs: 0, balls: 0, out: false, howOut: '' });
       match.nextBatterNo += 1;
       match.strikerIdx = match.batters.length - 1; // new batter on strike
+      // Run out: the new batter comes in at the end the dismissed
+      // batter was at. With odd runs completed the batters crossed,
+      // so the new batter ends up at the non-striker's end and the
+      // not-out batter takes strike.
+      if (opts.howOut === 'run out' && (runs - penalty) % 2 === 1) swapStrike();
     }
   } else if ((runs - penalty) % 2 === 1) {
     swapStrike();
@@ -356,11 +366,13 @@ function recordBallReplay(b) {
   striker().runs += batRuns;
   if (b.wicket) {
     match.wkts += 1;
-    striker().out = true; striker().howOut = 'out';
+    striker().out = true; striker().howOut = b.howOut || 'out';
     if (match.wkts < MAX_WICKETS) {
       match.batters.push({ name: 'Batter ' + match.nextBatterNo, runs: 0, balls: 0, out: false, howOut: '' });
       match.nextBatterNo += 1;
       match.strikerIdx = match.batters.length - 1;
+      // Run out, same end-swap as recordBall (odd runs = crossed).
+      if (b.howOut === 'run out' && (runs - penalty) % 2 === 1) swapStrike();
     }
   } else if ((runs - penalty) % 2 === 1) {
     swapStrike();
@@ -423,6 +435,7 @@ function isBallEntry(b) {
     typeof b.runs === 'number' && Number.isInteger(b.runs) && b.runs >= 0 &&
     typeof b.label === 'string' &&
     (b.wicket === undefined || typeof b.wicket === 'boolean') &&
+    (b.howOut === undefined || typeof b.howOut === 'string') &&
     (b.extra === undefined || b.extra === null ||
       b.extra === 'wide' || b.extra === 'noball' || b.extra === 'bye') &&
     (b.batRuns === undefined || b.batRuns === null ||
@@ -1637,6 +1650,23 @@ function bindUI() {
   $('btn-6nb').addEventListener('click', () => recordBall({ runs: 7, label: '6nb', legal: false, extra: 'noball', batRuns: 6 }));
   $('btn-wide-1bye').addEventListener('click', () => recordBall({ runs: 2, label: '2wd', legal: false, extra: 'wide', batRuns: 0 }));
   $('btn-wide-byes').addEventListener('click', () => recordBall({ runs: 3, label: '3wd', legal: false, extra: 'wide', batRuns: 0 }));
+  // No-ball + runs taken: team runs are penalty + bat runs (nb+1 = 2
+  // team runs, 1 to the batter, 1 extra); the ball doesn't count as
+  // legal, but it does count as a ball faced. The batRuns override
+  // is what keeps the 1-run penalty out of the batter's runs.
+  $('btn-nb-1').addEventListener('click', () => recordBall({ runs: 2, label: 'nb+1', legal: false, extra: 'noball', batRuns: 1 }));
+  $('btn-nb-2').addEventListener('click', () => recordBall({ runs: 3, label: 'nb+2', legal: false, extra: 'noball', batRuns: 2 }));
+  $('btn-nb-3').addEventListener('click', () => recordBall({ runs: 4, label: 'nb+3', legal: false, extra: 'noball', batRuns: 3 }));
+  // Run out: runs completed count to the striker, then the striker is
+  // out. Odd runs completed means the batters crossed, so the new
+  // batter comes in at the non-striker's end (handled in recordBall).
+  $('btn-ro-0').addEventListener('click', () => recordBall({ runs: 0, label: '0ro', wicket: true, howOut: 'run out' }));
+  $('btn-ro-1').addEventListener('click', () => recordBall({ runs: 1, label: '1ro', wicket: true, howOut: 'run out' }));
+  $('btn-ro-2').addEventListener('click', () => recordBall({ runs: 2, label: '2ro', wicket: true, howOut: 'run out' }));
+  // Stumped off a wide: the 1 run is the wide penalty only (no bat
+  // runs, no ball faced), and the wicket falls. Reuses the existing
+  // wide handling — a wide never credits bat runs or a ball faced.
+  $('btn-wide-stumped').addEventListener('click', () => recordBall({ runs: 1, label: 'Wwd', legal: false, extra: 'wide', wicket: true, howOut: 'stumped' }));
   $('btn-undo').addEventListener('click', undoLastBall);
   const redoBtn = $('btn-redo');
   if (redoBtn) redoBtn.addEventListener('click', redoLastBall);

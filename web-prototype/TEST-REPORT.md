@@ -856,3 +856,97 @@ white-ball mode never ran on iOS. No compile check possible here (no
 swiftc/Xcode on the VM); first check is ⌘B in Xcode on Mac, then pick
 Motion mask on device with a white ball and confirm detections come
 from the motion source, not colour fallback.
+
+## Dec 28 — scoring pad: no-ball + runs, run outs, stumped off wide
+
+The three gaps the Dec 27 backend pass left open. All seven new
+buttons live in the existing extras grid (2-column on phones,
+4-column wider — no CSS change; `.btn` class reused, 44px tap
+targets from the UI pass).
+
+### New buttons (`web/index.html`, extras grid)
+
+- No-ball + 1/2/3 runs (`btn-nb-1/2/3`): team runs are penalty +
+  bat runs (nb+1 = 2 team runs, 1 to the batter, 1 extra); the
+  ball doesn't count as legal but does count as a ball faced.
+  No engine change needed — the per-entry `batRuns` override
+  already handled this. Labels `nb+1/2/3` (not `1nb/2nb/3nb`:
+  the plain no-ball button already uses `1nb` for penalty-only).
+- Run out (0/1/2) (`btn-ro-0/1/2`): runs completed count to the
+  striker, then the striker is out. Labels `0ro/1ro/2ro`.
+- Stumped off wide (`btn-wide-stumped`): the 1 run is the wide
+  penalty only — no bat runs, no ball faced, no legal ball.
+  Reuses the existing wide handling. Label `Wwd`.
+
+### Engine changes (`web/app.js`, minimal)
+
+- `howOut` dismissal type, carried on each ball entry
+  (`recordBall` opts, stored on the entry, honoured by
+  `recordBallReplay`, validated in `isBallEntry`): `'out'` for a
+  plain wicket, `'run out'`, `'stumped'`. The scorecard already
+  renders `b.howOut`, so dismissals now read correctly instead
+  of every wicket showing 'out'. Survives undo/redo and reload
+  (the flag rides on the entry, same as `endedInnings`).
+- Run-out end-swap, in both `recordBall` and `recordBallReplay`:
+  with odd runs completed the batters crossed, so the new
+  batter comes in at the non-striker's end and the not-out
+  batter takes strike. Even runs (or 0) put the new batter on
+  strike, as before. The over-end swap still applies after it,
+  so a run out on the 6th ball still ends with the right batter
+  facing next over.
+
+### Checks
+
+- New `harness-scoring-dec28.js`: **87 passed, 0 failed**.
+  Buttons are exercised by clicking the stub elements, so the
+  `bindUI` wiring is tested, not just `recordBall` directly.
+  Covers per button: team runs, extras, striker runs/balls,
+  strike position, legal-ball count, label, over totals from
+  entries, undo/redo round-trips, save/reload/redo persistence
+  of `howOut`, and the match-end guard (10 wickets in innings 2,
+  then all three new buttons + a plain 4 — nothing scores).
+  Mixed-over check: nb+1 + ro-1 + stumped wide + dot + 4 + 3 dots
+  = 8-run over, labels `nb+1 1ro Wwd 0 4 0 0 0`, extras 2.
+- Regression: `harness-dec25.js` **88 passed, 0 failed**;
+  `harness-backend-dec27.js` **113 passed, 0 failed**.
+- Two harness bugs of mine caught while writing it (a commented-out
+  section opener, a wrong batter index in one assertion) — fixed in
+  the harness, not the app; no app bug was found by the new checks.
+
+### Deliberately left alone
+
+- Run out off a wide (wide + byes run + wicket): the remaining
+  combination. Not requested; it would need another button plus a
+  runs-taken choice, and the wide `batRuns` override would have to
+  be set to 0 (byes off a wide are not bat runs — `batRunsOf`
+  would otherwise credit them). Flagged for the next pad pass if
+  wanted.
+- No run-out-of-non-striker option: the buttons assume the
+  striker is run out. The engine's wicket path always dismisses
+  the striker.
+- No buttons for no-ball + 4/6 (already exist as `4nb`/`6nb`),
+  no-ball + 0 runs taken (the plain No-ball button), or wicket
+  on a no-ball (a batter cannot be out bowled/LBW on a no-ball;
+  a run out on a no-ball would be `btn-ro-*` with the no-ball
+  penalty missing — same gap class as run-out-off-wide).
+- `web/styles.css`, top-level `styles.css`, `ios/`, `models/`:
+  unchanged.
+
+### Still needs a phone to verify
+
+- The seven buttons on a real phone: tap targets with real
+  thumbs, the 15-button extras grid not feeling crowded at 390px,
+  labels (`nb+1`, `1ro`, `Wwd`) reading clearly in the over log.
+- A real run out called mid-match: the end-swap (odd runs) is
+  harness-verified but the scorecard dismissal text (`run out` /
+  `stumped`) wants one live look.
+- All earlier phone-only items still open (live camera, Xcode
+  ⌘B, Neural Engine timing, YOLO A/B, white vs red ball).
+
+### Files changed (Dec 28, local only — NOT pushed, NOT deployed)
+
+- `web/app.js` + top-level `app.js` re-synced (identical copies,
+  verified by diff).
+- `web/index.html` + top-level `index.html` re-synced (7 buttons).
+- `harness-scoring-dec28.js` added at repo root (87 checks).
+- `TEST-REPORT.md` (this entry).
