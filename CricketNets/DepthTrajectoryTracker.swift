@@ -60,6 +60,31 @@ final class DepthTrajectoryTracker: NSObject, ObservableObject {
     @Published private(set) var lastBallPoint: CGPoint?
     /// The full depth lookup behind the last frame — patch size, confident pixel count, distance.
     @Published private(set) var lastReading: BallDepthReading?
+    /// Depth Pro 2 (research only) — the same frame's depth from the
+    /// monocular model, for comparison against LiDAR. Nil until the
+    /// research toggle is on and a run has completed. Never feeds
+    /// scoring; see docs/depth-pro-2-research.md.
+    @Published private(set) var lastDepthPro2Reading: DepthPro2CoreML.DepthPro2Reading?
+    @Published private(set) var lastDepthPro2Distance: Double = 0
+    /// One frame's LiDAR-vs-Depth-Pro-2 comparison. Published on the
+    /// main thread alongside the LiDAR reading it compares against.
+    @Published private(set) var lastDepthComparison: DepthComparison?
+    /// Milliseconds the last Depth Pro 2 inference took.
+    @Published private(set) var depthPro2LastInferenceMs: Double?
+    /// Human-readable Depth Pro 2 status for the testing UI: off,
+    /// loading, loaded, or the load error.
+    @Published private(set) var depthPro2Status: String = "off"
+
+    /// LiDAR vs Depth Pro 2 on the same frame, at the same ball.
+    struct DepthComparison: Equatable {
+        let lidarDistance: Double
+        let depthPro2Distance: Double
+        let sizeGatePass: Bool?
+        let time: TimeInterval
+        /// Signed difference, DP2 minus LiDAR. Positive means Depth Pro
+        /// 2 reads the ball further away than LiDAR does.
+        var delta: Double { depthPro2Distance - lidarDistance }
+    }
     /// Azimuth of the shot in progress, recomputed as samples arrive. Lets the testing screen give
     /// immediate feedback while the phone placement is being adjusted, without waiting for a shot
     /// to finish and score.
@@ -115,6 +140,19 @@ final class DepthTrajectoryTracker: NSObject, ObservableObject {
     private let arQueue = DispatchQueue(label: "cricketnets.depth.ar")
     private let captureID = UUID()
 
+    /// Depth Pro 2 inference runs here, never on arQueue (it is ~17 ms
+    /// on a Mac and unmeasured on iPhone) and never on the main thread.
+    /// Latest frame only: a frame is skipped while one is in flight.
+    private let depthPro2Queue = DispatchQueue(label: "cricketnets.depth.depthpro2")
+    private var depthPro2 = DepthPro2CoreML()
+    /// Queue-confined (arQueue): true once the research toggle is on.
+    private var depthPro2Enabled = false
+    /// Guarded by depthPro2Lock: true while an inference is running.
+    /// Checked on arQueue before dispatching, so frames are dropped
+    /// instead of queueing up behind a slow run.
+    private let depthPro2Lock = NSLock()
+    private var _depthPro2Busy = false
+
     /// Written by the view, read on the frame queue.
     private let viewportLock = NSLock()
     private var _viewport = CGSize(width: 390, height: 844)
@@ -158,6 +196,78 @@ final class DepthTrajectoryTracker: NSObject, ObservableObject {
         funnel = FunnelCounts()
         framesSeen = 0
         pointsResolved = 0
+    }
+
+    // MARK: Depth Pro 2 (research only — comparison, never scoring)
+
+    /// Turn the Depth Pro 2 comparison on or off, from the testing UI.
+    /// Enabling loads the model (once, ~1.5 GB for S at 854x480, so it
+    /// is not loaded until asked for). Disabling stops new runs; a run
+    /// already in flight still publishes its comparison.
+    func setDepthPro2Enabled(_ enabled: Bool) {
+        arQueue.async { [weak self] in
+            guard let self else { return }
+            self.depthPro2Enabled = enabled
+            guard enabled else {
+                DispatchQueue.main.async { self.depthPro2Status = "off" }
+                return
+            }
+            DispatchQueue.main.async { self.depthPro2Status = "loading model…" }
+            let loaded = self.depthPro2.loadModel()
+            DispatchQueue.main.async {
+                self.depthPro2Status = loaded ? "loaded — comparing" : (self.depthPro2.loadError ?? "model not loaded")
+            }
+        }
+    }
+
+    /// Kick off a Depth Pro 2 run for a frame LiDAR already resolved.
+    /// Called on arQueue. Skips when the toggle is off, the model is
+    /// not loaded, or a run is already in flight — the comparison is
+    /// allowed to lag LiDAR, never to block it.
+    private func maybeRunDepthPro2(pixelBuffer: CVPixelBuffer,
+                                   normalized: CGPoint,
+                                   lidarDistance: Float,
+                                   radiusNormalized: Double,
+                                   focalLengthPx: Float,
+                                   capturedWidth: Int,
+                                   timestamp: TimeInterval) {
+        guard depthPro2Enabled, depthPro2.isModelLoaded else { return }
+        depthPro2Lock.lock()
+        guard !_depthPro2Busy else { depthPro2Lock.unlock(); return }
+        _depthPro2Busy = true
+        depthPro2Lock.unlock()
+        depthPro2Queue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.depthPro2Lock.lock()
+                self._depthPro2Busy = false
+                self.depthPro2Lock.unlock()
+            }
+            // Focal length in model-frame pixels: ARKit intrinsics are
+            // captured-image pixels, scaled by modelWidth / capturedWidth.
+            let modelFocal = focalLengthPx * Float(DepthPro2CoreML.modelWidth) / Float(max(capturedWidth, 1))
+            guard let predicted = self.depthPro2.predictDepth(pixelBuffer: pixelBuffer),
+                  let reading = self.depthPro2.depth(at: normalized, grid: predicted.grid,
+                                                     width: predicted.width, height: predicted.height,
+                                                     focalLengthPx: modelFocal) else { return }
+            // Size gate in captured-image terms: expected radius from
+            // the DP2 distance, against the radius actually detected.
+            let gate = DepthPro2CoreML.sizeGatePass(detectedRadiusNormalized: radiusNormalized,
+                                                    distance: Double(reading.distance),
+                                                    focalLengthPx: Double(focalLengthPx),
+                                                    frameWidthPx: Double(capturedWidth))
+            let comparison = DepthComparison(lidarDistance: Double(lidarDistance),
+                                             depthPro2Distance: Double(reading.distance),
+                                             sizeGatePass: gate, time: timestamp)
+            let inferenceMs = self.depthPro2.lastInferenceMs
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.lastDepthPro2Reading = reading
+                self.lastDepthPro2Distance = Double(reading.distance)
+                self.lastDepthComparison = comparison
+                self.depthPro2LastInferenceMs = inferenceMs
+            }
+        }
     }
 
     // MARK: Lifecycle
@@ -299,6 +409,15 @@ extension DepthTrajectoryTracker: ARSessionDelegate {
             publish(resolved: nil, reading: reading, ballPoint: normalized)
             return
         }
+
+        // Depth Pro 2 comparison (research only): same frame, same ball,
+        // async and droppable — it never blocks the LiDAR path and its
+        // result never feeds the world sample below.
+        maybeRunDepthPro2(pixelBuffer: pixelBuffer, normalized: normalized,
+                          lidarDistance: reading.distance,
+                          radiusNormalized: found.radiusNormalized,
+                          focalLengthPx: depthFocal, capturedWidth: width,
+                          timestamp: timestamp)
 
         let imagePoint = CGPoint(x: normalized.x * CGFloat(width), y: normalized.y * CGFloat(height))
         let cameraSpace = LiDARCalibrator.cameraSpacePoint(imagePoint: imagePoint,

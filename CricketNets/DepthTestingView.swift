@@ -19,6 +19,7 @@ struct DepthTestingView: View {
 
     @State private var tolerance = 1.0
     @State private var minShotSpeed = 4.0
+    @State private var depthPro2On = false
 
     var body: some View {
         GeometryReader { root in
@@ -181,6 +182,8 @@ struct DepthTestingView: View {
             Button("Reset counts") { tracker.resetCounters() }
                 .font(.caption2).buttonStyle(.bordered).tint(.white)
 
+            depthPro2Section
+
             Text(app.isBallCalibrated
                  ? "Green circle = the depth patch at the size it sampled. If it isn't on the ball, the distance is measuring something else."
                  : "No ball calibrated — 3D tracking needs one, since it finds the ball by colour.")
@@ -189,6 +192,42 @@ struct DepthTestingView: View {
         }
         .padding()
         .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    /// Depth Pro 2 comparison — research only. The toggle loads the
+    /// model (Apple research license, weights never in the repo) and
+    /// starts comparing its depth against LiDAR on the same frame, at
+    /// the same ball. Nothing here feeds scoring.
+    private var depthPro2Section: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Divider().overlay(.white.opacity(0.2))
+            Text("DEPTH PRO 2 — RESEARCH ONLY")
+                .font(.caption2.bold()).tracking(0.8)
+                .foregroundStyle(.purple.opacity(0.9))
+            Toggle("Compare monocular depth vs LiDAR", isOn: $depthPro2On)
+                .font(.caption)
+                .onChange(of: depthPro2On) { _, on in tracker.setDepthPro2Enabled(on) }
+            Text(tracker.depthPro2Status)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(tracker.depthPro2Status == "loaded — comparing" ? .green : .orange)
+            if let c = tracker.lastDepthComparison {
+                Text(String(format: "LiDAR %.2f m · DP2 %.2f m · Δ %+.2f m",
+                            c.lidarDistance, c.depthPro2Distance, c.delta))
+                    .font(.caption2.monospacedDigit()).foregroundStyle(.white)
+                Text("Size gate: \(c.sizeGatePass.map { $0 ? "pass" : "FAIL — wrong size for its depth" } ?? "n/a")")
+                    .font(.caption2)
+                    .foregroundStyle(c.sizeGatePass == false ? .orange : .white.opacity(0.6))
+                if let ms = tracker.depthPro2LastInferenceMs {
+                    Text(String(format: "DP2 inference %.0f ms/frame (S, 854×480)", ms))
+                        .font(.caption2.monospacedDigit()).foregroundStyle(.white.opacity(0.5))
+                }
+            } else if depthPro2On {
+                Text("Waiting for the first compared frame — keep the ball in view.")
+                    .font(.caption2).foregroundStyle(.white.opacity(0.6))
+            }
+            Text("Research for NCSU Club Cricket. Weights are Apple research-licensed — never ship this in a product.")
+                .font(.caption2).foregroundStyle(.white.opacity(0.5))
+        }
     }
 
     /// Move the phone, say where it is, then fine-tune until a straight ball reads straight.
